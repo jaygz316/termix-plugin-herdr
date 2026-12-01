@@ -26,7 +26,18 @@ export const MouseButton = {
   wheelDown: 65,
 } as const;
 
+const SHIFT_BIT = 4;
+const ALT_BIT = 8;
+const CTRL_BIT = 16;
 const MOTION = 32;
+
+export interface SgrMouseOptions {
+  release?: boolean;
+  motion?: boolean;
+  shift?: boolean;
+  alt?: boolean;
+  ctrl?: boolean;
+}
 
 /**
  * One SGR (mode 1006) mouse report. herdr turns on 1000, 1002, 1003 and 1006,
@@ -35,9 +46,14 @@ const MOTION = 32;
 export function sgrMouse(
   button: number,
   cell: Cell,
-  options: { release?: boolean; motion?: boolean } = {},
+  options: SgrMouseOptions = {},
 ): string {
-  const code = button + (options.motion ? MOTION : 0);
+  const code =
+    button +
+    (options.shift ? SHIFT_BIT : 0) +
+    (options.alt ? ALT_BIT : 0) +
+    (options.ctrl ? CTRL_BIT : 0) +
+    (options.motion ? MOTION : 0);
   return `\x1b[<${code};${cell.col};${cell.row}${options.release ? "m" : "M"}`;
 }
 
@@ -143,6 +159,17 @@ export class MouseModeTracker {
     return [1000, 1002, 1003].some((mode) => this.modes.has(mode));
   }
 
+  /** Whether the program wants button-event (1002) or any-event (1003) drag motion. */
+  get motionEnabled(): boolean {
+    if (this.assumeOn) return true;
+    return this.modes.has(1002) || this.modes.has(1003);
+  }
+
+  /** Whether the program wants hover motion without any button pressed (1003). */
+  get anyEventEnabled(): boolean {
+    return this.modes.has(1003);
+  }
+
   /** Feeds a chunk of terminal output. Returns true when `enabled` changed. */
   feed(data: string): boolean {
     const before = this.enabled;
@@ -163,8 +190,8 @@ export class MouseModeTracker {
     }
     // Once the program has said anything about the mouse, trust it.
     if (saw) this.assumeOn = false;
-    // A reset (RIS) clears every mode.
-    if (text.includes("\x1bc")) {
+    // Hard reset (RIS) or soft reset (DECSTR) clears mouse tracking modes.
+    if (text.includes("\x1bc") || text.includes("\x1b[!p")) {
       this.modes.clear();
       this.assumeOn = false;
     }
@@ -242,17 +269,17 @@ export function keyBytes(
   const alt = mods.alt ? "\x1b" : "";
   switch (key) {
     case "esc":
-      return "\x1b";
+      return alt + "\x1b";
     case "tab":
-      return mods.shift ? "\x1b[Z" : alt + "\t";
+      return mods.shift ? alt + "\x1b[Z" : alt + "\t";
     case "shiftTab":
-      return "\x1b[Z";
+      return alt + "\x1b[Z";
     case "enter":
       return alt + "\r";
     case "backspace":
       return alt + "\x7f";
     case "slash":
-      return alt + "/";
+      return mods.ctrl ? alt + "\x1f" : alt + "/";
     case "pageUp":
       return param > 1 ? `\x1b[5;${param}~` : "\x1b[5~";
     case "pageDown":
@@ -282,6 +309,9 @@ export function charBytes(char: string, mods: Modifiers): string {
     else if (char === "[") out = "\x1b";
     else if (char === "\\") out = "\x1c";
     else if (char === "]") out = "\x1d";
+    else if (char === "^" || char === "6") out = "\x1e";
+    else if (char === "/" || char === "_") out = "\x1f";
+    else if (char === "?") out = "\x7f";
   }
   return (mods.alt ? "\x1b" : "") + out;
 }

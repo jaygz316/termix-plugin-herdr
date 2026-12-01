@@ -26,7 +26,6 @@
     "spaces": "Spaces",
     "thisComputer": "This computer",
     "newSpace": "New space",
-    "newWorktree": "New worktree…",
     "newTerminal": "Terminal",
     "startAgent": "Start an agent",
     "agents": "Agents",
@@ -43,6 +42,7 @@
     "newMenu": "New tab, agent or space",
     "search": "Filter spaces and agents",
     "searchPlaceholder": "Filter spaces, branches, agents…",
+    "clearFilter": "Clear filter",
     "noMatches": "No matching spaces or agents",
     "resizeSidebar": "Drag to resize sidebar (double-click to reset)",
     "resizeSplit": "Drag to resize Spaces and Agents split (double-click to reset)",
@@ -105,24 +105,24 @@
     "end": "End",
     "homeShort": "Home",
     "endShort": "End",
-    "typeCtrl": "Ctrl +",
-    "typeAlt": "Alt +",
-    "typeCtrlAlt": "Ctrl+Alt +",
     "modifiedKey": "Key to send with the modifier",
     "cancel": "Cancel"
   },
   "actions": {
     "workspaces": "Spaces",
     "workspacesHint": "Open herdr's workspace picker (prefix, w)",
+    "workspacesHcHint": "Show or hide Herdr spaces",
     "goto": "Go to",
     "gotoHint": "Open herdr's go to picker (prefix, g)",
+    "gotoHcHint": "Open Herdr navigator",
     "newTab": "New tab",
     "previousTab": "Previous tab",
     "nextTab": "Next tab",
     "splitRight": "Split right",
     "splitDown": "Split down",
     "zoom": "Zoom pane",
-    "sidebarHint": "Show or hide herdr's sidebar (prefix, b)"
+    "sidebarHint": "Show or hide herdr's sidebar (prefix, b)",
+    "sidebarHcHint": "Show or hide Herdr sidebar"
   },
   "navigator": {
     "session": "Session",
@@ -158,7 +158,7 @@
       "up": "Resize pane up",
       "right": "Resize pane right"
     },
-    "launchAgent": "Launch {{agent}}",
+    "launchAgent": "Launch agent",
     "outputPreview": "Output: {{name}}",
     "copyOutput": "Copy output",
     "refreshOutput": "Refresh output",

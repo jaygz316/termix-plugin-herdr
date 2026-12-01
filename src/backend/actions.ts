@@ -1,7 +1,9 @@
 import {
   SUPPORTED_AGENT_KINDS,
+  isMachineName,
   isPaneId,
   isTabId,
+  isTemplateName,
   isWorkspaceId,
   type AgentKind,
 } from "../shared/herdr.js";
@@ -147,6 +149,75 @@ function direction4(params: Params): "left" | "right" | "up" | "down" {
   throw new ActionError("direction must be left, right, up or down");
 }
 
+function optionalText(params: Params, key: string): string | null {
+  const value = params[key];
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string") {
+    throw new ActionError(`Invalid ${key}`);
+  }
+  if (value.length > MAX_TEXT || value.includes("\u0000")) {
+    throw new ActionError(`Invalid ${key}`);
+  }
+  return value;
+}
+
+function machineName(params: Params, key = "name"): string {
+  const value = params[key];
+  if (!isMachineName(value)) throw new ActionError(`Invalid ${key}`);
+  return value;
+}
+
+function optionalMachineName(params: Params, key = "machine"): string | null {
+  const value = params[key];
+  if (value === undefined || value === null || value === "") return null;
+  if (!isMachineName(value)) throw new ActionError(`Invalid ${key}`);
+  return value;
+}
+
+function optionalTemplateName(params: Params): string | null {
+  const value = params.template;
+  if (value === undefined || value === null || value === "") return null;
+  if (!isTemplateName(value)) throw new ActionError("Invalid template");
+  return value;
+}
+
+function positiveIndex(params: Params, key = "index"): number {
+  const num = Number(params[key]);
+  if (!Number.isInteger(num) || num < 1 || num > 999) {
+    throw new ActionError(`Invalid ${key}`);
+  }
+  return num;
+}
+
+function moveDelta(params: Params): number {
+  const num = Number(params.by);
+  if (!Number.isInteger(num) || num === 0 || Math.abs(num) > 100) {
+    throw new ActionError("Invalid by offset");
+  }
+  return num;
+}
+
+function safeTargetString(
+  params: Params,
+  key: string,
+  required: boolean,
+): string | null {
+  const raw = typeof params[key] === "string" ? params[key].trim() : "";
+  if (!raw) {
+    if (required) throw new ActionError(`${key} is required`);
+    return null;
+  }
+  if (
+    raw.length > MAX_PATH ||
+    raw.startsWith("-") ||
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u001f\u007f]/.test(raw)
+  ) {
+    throw new ActionError(`Invalid ${key}`);
+  }
+  return raw;
+}
+
 function resizeAmount(params: Params): string | null {
   if (params.amount === undefined || params.amount === null) return null;
   const num = Number(params.amount);
@@ -161,6 +232,10 @@ const builders: Record<string, (params: Params) => HerdrAction> = {
   "workspace.create": (p) => {
     const name = label(p, false);
     const cwd = cwdPath(p, "cwd");
+    optionalMachineName(p, "machine");
+    if (p.agent !== undefined && p.agent !== "") agentKind({ kind: p.agent });
+    optionalTemplateName(p);
+    optionalText(p, "task");
     return cli(
       "workspace",
       "create",
@@ -169,8 +244,22 @@ const builders: Record<string, (params: Params) => HerdrAction> = {
       "--focus",
     );
   },
-  "workspace.rename": (p) =>
-    cli("workspace", "rename", workspace(p), label(p, true)!),
+  "workspace.move": (p) => {
+    const id = workspace(p);
+    const index = positiveIndex(p, "index");
+    return cli("workspace", "move", id, String(index));
+  },
+  "workspace.rename": (p) => {
+    const id = workspace(p);
+    const name = label(p, true)!;
+    return cli(
+      "workspace",
+      "rename",
+      ...(name.startsWith("-") ? ["--"] : []),
+      id,
+      name,
+    );
+  },
   "workspace.close": (p) =>
     cli(
       "workspace",
@@ -205,7 +294,9 @@ const builders: Record<string, (params: Params) => HerdrAction> = {
   "tab.create": (p) => {
     const name = label(p, false);
     const cwd = cwdPath(p, "cwd");
-    if (p.agent !== undefined) agentKind({ kind: p.agent });
+    if (p.agent !== undefined && p.agent !== "") agentKind({ kind: p.agent });
+    optionalTemplateName(p);
+    optionalText(p, "task");
     return cli(
       "tab",
       "create",
@@ -216,13 +307,45 @@ const builders: Record<string, (params: Params) => HerdrAction> = {
       "--focus",
     );
   },
-  "tab.rename": (p) => cli("tab", "rename", tab(p), label(p, true)!),
+  "tab.move": (p) => {
+    const id = tab(p);
+    if (p.index !== undefined) {
+      return cli(
+        "tab",
+        "move",
+        id,
+        "--index",
+        String(positiveIndex(p, "index")),
+      );
+    }
+    return cli("tab", "move", id, "--by", String(moveDelta(p)));
+  },
+  "tab.settle": (p) => cli("tab", "settle", tab(p)),
+  "tab.unsettle": (p) => cli("tab", "unsettle", tab(p)),
+  "tab.rename": (p) => {
+    const id = tab(p);
+    const name = label(p, true)!;
+    return cli(
+      "tab",
+      "rename",
+      ...(name.startsWith("-") ? ["--"] : []),
+      id,
+      name,
+    );
+  },
   "tab.close": (p) => cli("tab", "close", tab(p)),
   "pane.focus": (p) => ({ kind: "focusPane", paneId: pane(p) }),
   "pane.rename": (p) => {
     const id = pane(p);
     if (p.clear === true) return cli("pane", "rename", id, "--clear");
-    return cli("pane", "rename", id, label(p, true)!);
+    const name = label(p, true)!;
+    return cli(
+      "pane",
+      "rename",
+      ...(name.startsWith("-") ? ["--"] : []),
+      id,
+      name,
+    );
   },
   "pane.split": (p) =>
     cli("pane", "split", pane(p), "--direction", direction(p), "--focus"),
@@ -256,11 +379,41 @@ const builders: Record<string, (params: Params) => HerdrAction> = {
   },
   "pane.zoom": (p) => cli("pane", "zoom", pane(p), "--toggle"),
   "pane.close": (p) => cli("pane", "close", pane(p)),
-  "pane.sendText": (p) => cli("pane", "send-text", pane(p), text(p, "text")),
+  "pane.sendText": (p) => {
+    const id = pane(p);
+    const value = text(p, "text");
+    return cli(
+      "pane",
+      "send-text",
+      ...(value.startsWith("-") ? ["--"] : []),
+      id,
+      value,
+    );
+  },
   "pane.sendKeys": (p) => cli("pane", "send-keys", pane(p), ...keys(p)),
-  "pane.run": (p) => cli("pane", "run", pane(p), text(p, "command")),
+  "pane.run": (p) => {
+    const id = pane(p);
+    const value = text(p, "command");
+    return cli(
+      "pane",
+      "run",
+      ...(value.startsWith("-") ? ["--"] : []),
+      id,
+      value,
+    );
+  },
   "pane.interrupt": (p) => cli("pane", "send-keys", pane(p), "ctrl+c"),
-  "agent.prompt": (p) => cli("agent", "prompt", pane(p), text(p, "text")),
+  "agent.prompt": (p) => {
+    const id = pane(p);
+    const value = text(p, "text");
+    return cli(
+      "agent",
+      "prompt",
+      ...(value.startsWith("-") ? ["--"] : []),
+      id,
+      value,
+    );
+  },
   "agent.pin": (p) => {
     const id = pane(p);
     if (typeof p.pinned !== "boolean") {
@@ -279,6 +432,32 @@ const builders: Record<string, (params: Params) => HerdrAction> = {
     const name = agentName(p, kind);
     return cli("agent", "start", name, "--kind", kind, "--pane", id);
   },
+  "terminal.keep": (p) => {
+    const id = pane(p);
+    const place = p.place ?? "tab";
+    if (place !== "tab" && place !== "right" && place !== "down") {
+      throw new ActionError("place must be tab, right, or down");
+    }
+    return cli("terminal", "keep", id, "--place", place);
+  },
+  "terminal.park": (p) => cli("terminal", "park", pane(p)),
+  "terminal.respawn": (p) => {
+    const id = pane(p);
+    if (typeof p.keep !== "boolean") {
+      throw new ActionError("keep must be a boolean");
+    }
+    return cli("terminal", "keep", id, ...(p.keep ? [] : ["--off"]));
+  },
+  "machine.add": (p) => {
+    const name = machineName(p, "name");
+    const target = safeTargetString(p, "target", true)!;
+    const via = safeTargetString(p, "via", false);
+    return cli("machine", "add", name, target, ...(via ? ["--via", via] : []));
+  },
+  "machine.connect": (p) => cli("machine", "connect", machineName(p, "name")),
+  "machine.rename": (p) =>
+    cli("machine", "rename", machineName(p, "name"), machineName(p, "newName")),
+  "machine.remove": (p) => cli("machine", "rm", machineName(p, "name")),
 };
 
 function cli(...args: string[]): HerdrAction {

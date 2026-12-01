@@ -95,6 +95,7 @@ export async function startServer(
     pluginId: manifest.id,
     manifest,
     capabilities: manifest.capabilities,
+    sandbox: true,
     router: () => (router = express.Router()),
     permissions: options.permissions ?? ["herdr.use"],
     hosts: options.hosts ?? [host()],

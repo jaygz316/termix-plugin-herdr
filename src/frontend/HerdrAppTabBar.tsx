@@ -1,6 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useToast, useTranslation } from "@termix-ssh/plugin-sdk/frontend";
-import { ListRowAction, cn, useConfirm } from "@termix-ssh/plugin-sdk/ui";
+import {
+  ForeignOccluder,
+  ListRowAction,
+  cn,
+  useConfirm,
+} from "@termix-ssh/plugin-sdk/ui";
 import {
   Bot,
   Check,
@@ -88,6 +93,8 @@ interface HerdrAppTabBarProps {
   run: RunAction;
   sidebarMode: SidebarMode;
   onExpandSidebar: () => void;
+  /** True when multi-pane splits are rendered side-by-side in `HerdrSplitGrid`. */
+  isSplitGridVisible?: boolean;
 }
 
 /**
@@ -100,6 +107,7 @@ export function HerdrAppTabBar({
   run,
   sidebarMode,
   onExpandSidebar,
+  isSplitGridVisible = false,
 }: HerdrAppTabBarProps) {
   const { t } = useTranslation();
   const toast = useToast();
@@ -131,6 +139,19 @@ export function HerdrAppTabBar({
     tabPanes.find((p) => p.pane_id === snapshot.focused_pane_id) ??
     tabPanes.find((p) => p.focused) ??
     tabPanes[0];
+
+  useEffect(() => {
+    setQuickDraft("");
+  }, [focusedPane?.pane_id]);
+
+  useEffect(() => {
+    if (
+      renamingTabId &&
+      !snapshot.tabs.some((tab) => tab.tab_id === renamingTabId)
+    ) {
+      setRenamingTabId(null);
+    }
+  }, [renamingTabId, snapshot.tabs]);
 
   async function confirmCloseTab(tab: HerdrTab) {
     const ok = await confirm({
@@ -190,7 +211,7 @@ export function HerdrAppTabBar({
       data-testid="herdr-app-tabbar"
     >
       {/* Top tab strip */}
-      <div className="relative flex h-9 items-center gap-1 overflow-x-auto px-2">
+      <div className="relative flex h-9 items-center gap-1 px-2">
         {sidebarMode === "hidden" && (
           <ListRowAction
             label={t("toolbar.sidebarExpand")}
@@ -200,88 +221,100 @@ export function HerdrAppTabBar({
           </ListRowAction>
         )}
 
-        {spaceTabs.map((tab) => {
-          const isFocused = tab.tab_id === focusedTab?.tab_id;
-          const layout = snapshot.layouts.find((l) => l.tab_id === tab.tab_id);
-          const hasAgent = snapshot.panes.some(
-            (p) => p.tab_id === tab.tab_id && Boolean(p.agent),
-          );
+        <div className="flex min-w-0 items-center gap-1 overflow-x-auto py-1">
+          {spaceTabs.map((tab) => {
+            const isFocused = tab.tab_id === focusedTab?.tab_id;
+            const layout = snapshot.layouts.find(
+              (l) => l.tab_id === tab.tab_id,
+            );
+            const hasAgent = snapshot.panes.some(
+              (p) => p.tab_id === tab.tab_id && Boolean(p.agent),
+            );
 
-          if (renamingTabId === tab.tab_id) {
+            if (renamingTabId === tab.tab_id) {
+              return (
+                <form
+                  key={tab.tab_id}
+                  className="flex shrink-0 items-center gap-1"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const next = renameDraft.trim();
+                    setRenamingTabId(null);
+                    if (next) {
+                      void run("tab.rename", {
+                        tabId: tab.tab_id,
+                        label: next,
+                      });
+                    }
+                  }}
+                >
+                  <input
+                    autoFocus
+                    aria-label={t("navigator.newName")}
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                      if (e.key === "Escape") setRenamingTabId(null);
+                    }}
+                    className="h-6 w-28 rounded border border-border bg-transparent px-1.5 text-xs"
+                  />
+                  <ListRowAction label={t("navigator.save")} type="submit">
+                    <Check className="size-3" />
+                  </ListRowAction>
+                </form>
+              );
+            }
+
             return (
-              <form
+              <div
                 key={tab.tab_id}
-                className="flex items-center gap-1"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const next = renameDraft.trim();
-                  setRenamingTabId(null);
-                  if (next) {
-                    void run("tab.rename", { tabId: tab.tab_id, label: next });
+                role="tab"
+                aria-selected={isFocused}
+                tabIndex={0}
+                onClick={() => void run("tab.focus", { tabId: tab.tab_id })}
+                onDoubleClick={() => {
+                  setRenameDraft(tab.label);
+                  setRenamingTabId(tab.tab_id);
+                }}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void run("tab.focus", { tabId: tab.tab_id });
                   }
                 }}
+                className={cn(
+                  "group flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs cursor-pointer transition-colors",
+                  isFocused
+                    ? "border-accent-brand/50 bg-accent-brand/15 text-foreground font-medium"
+                    : "border-transparent bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground",
+                )}
               >
-                <input
-                  autoFocus
-                  aria-label={t("navigator.newName")}
-                  value={renameDraft}
-                  onChange={(e) => setRenameDraft(e.target.value)}
-                  onKeyDown={(e) =>
-                    e.key === "Escape" && setRenamingTabId(null)
-                  }
-                  className="h-6 w-28 rounded border border-border bg-transparent px-1.5 text-xs"
-                />
-                <ListRowAction label={t("navigator.save")} type="submit">
-                  <Check className="size-3" />
-                </ListRowAction>
-              </form>
-            );
-          }
-
-          return (
-            <div
-              key={tab.tab_id}
-              role="tab"
-              aria-selected={isFocused}
-              tabIndex={0}
-              onClick={() => void run("tab.focus", { tabId: tab.tab_id })}
-              onDoubleClick={() => {
-                setRenameDraft(tab.label);
-                setRenamingTabId(tab.tab_id);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  void run("tab.focus", { tabId: tab.tab_id });
-                }
-              }}
-              className={cn(
-                "group flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs cursor-pointer transition-colors",
-                isFocused
-                  ? "border-accent-brand/50 bg-accent-brand/15 text-foreground font-medium"
-                  : "border-transparent bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground",
-              )}
-            >
-              {hasAgent ? (
-                <Bot className="size-3 shrink-0 text-accent-brand" />
-              ) : (
-                <TerminalSquare className="size-3 shrink-0 opacity-70" />
-              )}
-              <span className="max-w-36 truncate">{tab.label}</span>
-              {layout?.zoomed && (
-                <span
-                  className="rounded bg-accent-brand/20 px-1 text-[10px] font-bold text-accent-brand"
-                  title={t("chrome.zoomed")}
-                >
-                  Z
-                </span>
-              )}
-              <TabStatusDot status={tab.agent_status} />
-              {spaceTabs.length > 1 && (
+                {hasAgent ? (
+                  <Bot className="size-3 shrink-0 text-accent-brand" />
+                ) : (
+                  <TerminalSquare className="size-3 shrink-0 opacity-70" />
+                )}
+                <span className="max-w-36 truncate">{tab.label}</span>
+                {layout?.zoomed && (
+                  <span
+                    className="rounded bg-accent-brand/20 px-1 text-[10px] font-bold text-accent-brand"
+                    title={t("chrome.zoomed")}
+                  >
+                    Z
+                  </span>
+                )}
+                <TabStatusDot status={tab.agent_status} />
                 <button
                   type="button"
                   title={t("navigator.closeTab")}
-                  aria-label={t("navigator.closeTab")}
+                  aria-label={
+                    isFocused
+                      ? t("navigator.closeTab")
+                      : `${t("navigator.closeTab")} ${tab.label}`
+                  }
+                  onKeyDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
                     void confirmCloseTab(tab);
@@ -290,19 +323,19 @@ export function HerdrAppTabBar({
                     "rounded p-0.5 text-muted-foreground hover:bg-destructive/20 hover:text-destructive",
                     isFocused
                       ? "opacity-80 hover:opacity-100"
-                      : "opacity-0 group-hover:opacity-80",
+                      : "opacity-0 group-hover:opacity-80 group-focus-within:opacity-80 pointer-coarse:opacity-70",
                   )}
                 >
                   <X className="size-3" />
                 </button>
-              )}
-            </div>
-          );
-        })}
+              </div>
+            );
+          })}
+        </div>
 
-        {/* + New Menu button */}
+        {/* + New Menu button (kept outside overflow-x-auto so the dropdown never clips) */}
         {activeWsId && (
-          <div className="relative">
+          <div className="relative shrink-0">
             <button
               type="button"
               title={t("chrome.newMenu")}
@@ -320,8 +353,11 @@ export function HerdrAppTabBar({
               />
             )}
             {newMenuOpen && (
-              <div
-                className="absolute left-0 top-8 z-40 w-48 rounded-md border border-border bg-background p-1.5 shadow-lg"
+              <ForeignOccluder
+                className={cn(
+                  "absolute top-8 z-40 w-48 rounded-md border border-border bg-background p-1.5 shadow-lg",
+                  spaceTabs.length > 2 ? "right-0" : "left-0",
+                )}
                 data-testid="herdr-new-menu"
               >
                 <button
@@ -373,7 +409,7 @@ export function HerdrAppTabBar({
                   <FolderPlus className="size-3.5 text-muted-foreground" />
                   <span>{t("chrome.newSpace")}</span>
                 </button>
-              </div>
+              </ForeignOccluder>
             )}
           </div>
         )}
@@ -383,30 +419,52 @@ export function HerdrAppTabBar({
       {focusedPane && (
         <div className="flex h-7 items-center justify-between gap-2 border-t border-border/60 bg-muted/20 px-2.5 text-[11px]">
           <div className="flex min-w-0 flex-1 items-center gap-2">
-            {/* Multi-pane split switcher pills when tab has >1 split panes */}
-            {tabPanes.length > 1 ? (
+            {/* Multi-pane split switcher pills when tab has >1 split panes and only one pane is shown (mobile or zoomed) */}
+            {tabPanes.length > 1 && !isSplitGridVisible ? (
               <div className="flex items-center gap-1 overflow-x-auto">
                 {tabPanes.map((pane, idx) => {
                   const isActive = pane.pane_id === focusedPane.pane_id;
+                  const pLabel = paneDisplayName(pane);
                   return (
-                    <button
+                    <div
                       key={pane.pane_id}
-                      type="button"
-                      onClick={() =>
-                        void run("pane.focus", { paneId: pane.pane_id })
-                      }
                       className={cn(
-                        "flex h-5 items-center gap-1 rounded px-1.5 text-[11px] transition-colors",
+                        "group flex h-5 shrink-0 items-center gap-0.5 rounded pl-1.5 pr-1 text-[11px] transition-colors",
                         isActive
                           ? "bg-accent-brand/20 text-foreground font-medium"
                           : "text-muted-foreground hover:bg-muted hover:text-foreground",
                       )}
                     >
-                      <span>
-                        {idx + 1}: {paneDisplayName(pane)}
-                      </span>
-                      <TabStatusDot status={pane.agent_status} />
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void run("pane.focus", { paneId: pane.pane_id })
+                        }
+                        className="flex items-center gap-1"
+                      >
+                        <span>
+                          {idx + 1}: {pLabel}
+                        </span>
+                        <TabStatusDot status={pane.agent_status} />
+                      </button>
+                      <button
+                        type="button"
+                        title={`${t("navigator.closePane")} (${pLabel})`}
+                        aria-label={`${t("navigator.closePane")} ${pLabel}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void confirmClosePane(pane);
+                        }}
+                        className={cn(
+                          "rounded p-0.5 text-muted-foreground hover:bg-destructive/20 hover:text-destructive",
+                          isActive
+                            ? "opacity-80 hover:opacity-100"
+                            : "opacity-0 group-hover:opacity-80 group-focus-within:opacity-80 pointer-coarse:opacity-70",
+                        )}
+                      >
+                        <X className="size-2.5" />
+                      </button>
+                    </div>
                   );
                 })}
               </div>
@@ -457,6 +515,7 @@ export function HerdrAppTabBar({
             <button
               type="button"
               title={t("chrome.quickPrompt")}
+              aria-label={t("chrome.quickPrompt")}
               onClick={() => setQuickPromptOpen((open) => !open)}
               className={cn(
                 "rounded p-1 hover:bg-muted",
@@ -470,6 +529,7 @@ export function HerdrAppTabBar({
             <button
               type="button"
               title={t("actions.splitRight")}
+              aria-label={t("actions.splitRight")}
               onClick={() =>
                 void run("pane.split", {
                   paneId: focusedPane.pane_id,
@@ -483,6 +543,7 @@ export function HerdrAppTabBar({
             <button
               type="button"
               title={t("actions.splitDown")}
+              aria-label={t("actions.splitDown")}
               onClick={() =>
                 void run("pane.split", {
                   paneId: focusedPane.pane_id,
@@ -496,6 +557,7 @@ export function HerdrAppTabBar({
             <button
               type="button"
               title={t("actions.zoom")}
+              aria-label={t("actions.zoom")}
               onClick={() =>
                 void run("pane.zoom", { paneId: focusedPane.pane_id })
               }
@@ -511,6 +573,7 @@ export function HerdrAppTabBar({
             <button
               type="button"
               title={t("navigator.interruptPane")}
+              aria-label={t("navigator.interruptPane")}
               onClick={() =>
                 void run("pane.interrupt", { paneId: focusedPane.pane_id })
               }
@@ -518,16 +581,16 @@ export function HerdrAppTabBar({
             >
               <OctagonX className="size-3" />
             </button>
-            {tabPanes.length > 1 && (
-              <button
-                type="button"
-                title={t("navigator.closePane")}
-                onClick={() => void confirmClosePane(focusedPane)}
-                className="rounded p-1 text-muted-foreground hover:bg-destructive/20 hover:text-destructive"
-              >
-                <X className="size-3" />
-              </button>
-            )}
+            <button
+              type="button"
+              title={t("navigator.closePane")}
+              aria-label={t("navigator.closePane")}
+              data-testid="herdr-close-focused-pane"
+              onClick={() => void confirmClosePane(focusedPane)}
+              className="rounded p-1 text-muted-foreground hover:bg-destructive/20 hover:text-destructive"
+            >
+              <X className="size-3" />
+            </button>
           </div>
         </div>
       )}

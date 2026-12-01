@@ -6,6 +6,7 @@ import type {
 import {
   HOST_SETTINGS,
   isHcBinaryName,
+  isMachineName,
   isPaneId,
   normalizeBinary,
   normalizeRuntimeMode,
@@ -25,6 +26,11 @@ import {
   readHostSnapshot,
   shouldUseHcForAction,
 } from "./hc-actions.js";
+import {
+  listHcTemplates,
+  readHostFiles,
+  readHostGitChanges,
+} from "./hc-extras.js";
 import { HC_STATE_MARKER, buildStateScript } from "./hc-snapshot.js";
 import {
   HerdrCommandError,
@@ -201,10 +207,21 @@ async function focusPane(
     }),
   );
   if (result.code === 0) {
-    const response = JSON.parse(result.stdout || "{}") as {
+    let response: {
       result?: unknown;
       error?: { code?: string; message?: string };
     };
+    try {
+      response = JSON.parse(result.stdout || "{}") as {
+        result?: unknown;
+        error?: { code?: string; message?: string };
+      };
+    } catch {
+      throw new HerdrCommandError(
+        "herdr returned invalid socket JSON",
+        "HERDR_ERROR",
+      );
+    }
     if (response.error) {
       throw new HerdrCommandError(
         response.error.message ?? "herdr refused to focus the pane",
@@ -562,4 +579,181 @@ export function registerRoutes(router: Router, ctx: PluginContext): void {
       }
     },
   );
+
+  function safeQueryPath(value: unknown): string | null {
+    if (typeof value !== "string") return null;
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (
+      trimmed.length > 512 ||
+      trimmed.startsWith("-") ||
+      // eslint-disable-next-line no-control-regex
+      /[\u0000-\u001f\u007f]/.test(trimmed)
+    ) {
+      throw new ActionError("Invalid path");
+    }
+    return trimmed;
+  }
+
+  function safeQueryMachine(value: unknown): string | null {
+    if (typeof value !== "string" || !value.trim()) return null;
+    const trimmed = value.trim();
+    if (!isMachineName(trimmed)) {
+      throw new ActionError("Invalid machine");
+    }
+    return trimmed;
+  }
+
+  /**
+   * @openapi
+   * /plugin-api/herdr/hosts/{hostId}/templates:
+   *   get:
+   *     summary: List installed herdr-core (hc) agent templates on an SSH host
+   *     parameters:
+   *       - in: path
+   *         name: hostId
+   *         required: true
+   *         schema:
+   *           type: integer
+   *       - in: query
+   *         name: session
+   *         schema:
+   *           type: string
+   *     responses:
+   *       200:
+   *         description: Available agent templates
+   *       424:
+   *         description: The host could not be reached
+   */
+  router.get(
+    "/hosts/:hostId/templates",
+    async (req: Request, res: Response) => {
+      const target = await requireTarget(ctx, req, res);
+      if (!target) return;
+      if (target.runtimeMode === "legacy") {
+        res.json({ templates: [] });
+        return;
+      }
+      try {
+        const templates = await withClient(ctx, target, (client) =>
+          listHcTemplates(client, target),
+        );
+        res.json({ templates });
+      } catch (err) {
+        sendActionError(res, err);
+      }
+    },
+  );
+
+  /**
+   * @openapi
+   * /plugin-api/herdr/hosts/{hostId}/changes:
+   *   get:
+   *     summary: Inspect git status and unified diffs for a workspace folder
+   *     parameters:
+   *       - in: path
+   *         name: hostId
+   *         required: true
+   *         schema:
+   *           type: integer
+   *       - in: query
+   *         name: cwd
+   *         required: true
+   *         schema:
+   *           type: string
+   *       - in: query
+   *         name: machine
+   *         schema:
+   *           type: string
+   *       - in: query
+   *         name: path
+   *         schema:
+   *           type: string
+   *       - in: query
+   *         name: session
+   *         schema:
+   *           type: string
+   *     responses:
+   *       200:
+   *         description: Git repository status and optional file diff
+   *       400:
+   *         description: Invalid cwd, machine or path parameter
+   *       424:
+   *         description: The host could not be reached
+   */
+  router.get("/hosts/:hostId/changes", async (req: Request, res: Response) => {
+    const target = await requireTarget(ctx, req, res);
+    if (!target) return;
+    try {
+      const cwd = safeQueryPath(req.query.cwd);
+      if (!cwd) {
+        res.status(400).json({ error: "cwd is required" });
+        return;
+      }
+      const machine = safeQueryMachine(req.query.machine);
+      const diffPath = safeQueryPath(req.query.path);
+      const data = await withClient(ctx, target, (client) =>
+        readHostGitChanges(client, target, { cwd, machine, diffPath }),
+      );
+      res.json(data);
+    } catch (err) {
+      sendActionError(res, err);
+    }
+  });
+
+  /**
+   * @openapi
+   * /plugin-api/herdr/hosts/{hostId}/files:
+   *   get:
+   *     summary: List directory entries or read a text file in a workspace folder
+   *     parameters:
+   *       - in: path
+   *         name: hostId
+   *         required: true
+   *         schema:
+   *           type: integer
+   *       - in: query
+   *         name: cwd
+   *         required: true
+   *         schema:
+   *           type: string
+   *       - in: query
+   *         name: machine
+   *         schema:
+   *           type: string
+   *       - in: query
+   *         name: path
+   *         schema:
+   *           type: string
+   *       - in: query
+   *         name: session
+   *         schema:
+   *           type: string
+   *     responses:
+   *       200:
+   *         description: Directory entries or file contents
+   *       400:
+   *         description: Invalid cwd, machine or path parameter
+   *       424:
+   *         description: The host could not be reached
+   */
+  router.get("/hosts/:hostId/files", async (req: Request, res: Response) => {
+    const target = await requireTarget(ctx, req, res);
+    if (!target) return;
+    try {
+      const cwd = safeQueryPath(req.query.cwd);
+      if (!cwd) {
+        res.status(400).json({ error: "cwd is required" });
+        return;
+      }
+      const machine = safeQueryMachine(req.query.machine);
+      const filePath = safeQueryPath(req.query.path);
+      const data = await withClient(ctx, target, (client) =>
+        readHostFiles(client, target, { cwd, machine, filePath }),
+      );
+      res.json(data);
+    } catch (err) {
+      sendActionError(res, err);
+    }
+  });
 }

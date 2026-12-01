@@ -241,6 +241,81 @@ export class HerdrCommandError extends Error {
   }
 }
 
+export interface HcRpcErrorPayload {
+  code?: number | string;
+  message?: string;
+  data?: { kind?: string };
+}
+
+export interface HcRpcEnvelope {
+  id?: number | string;
+  result?: unknown;
+  error?: HcRpcErrorPayload | string;
+}
+
+function throwFromRpcError(err: HcRpcErrorPayload | string): never {
+  if (typeof err === "string") {
+    throw new HerdrCommandError(err, "HERDR_ERROR");
+  }
+  const rawKind =
+    err.data?.kind ?? (typeof err.code === "string" ? err.code : undefined);
+  const mappedKind = rawKind === "blocked" ? "agent_blocked" : rawKind;
+  throw new HerdrCommandError(
+    err.message || mappedKind || "hc RPC error",
+    "HERDR_ERROR",
+    mappedKind,
+  );
+}
+
+/**
+ * Parses newline-delimited JSON-RPC 2.0 replies from `hc connect`, indexed by
+ * request `id`. Checks transport exit code first.
+ */
+export function parseHcRpcResponses(
+  result: ScriptResult,
+): Map<string, HcRpcEnvelope> {
+  checkHerdrResult(result);
+  const map = new Map<string, HcRpcEnvelope>();
+  for (const line of result.stdout.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      const msg = JSON.parse(trimmed) as HcRpcEnvelope;
+      if (msg.id !== undefined) {
+        map.set(String(msg.id), msg);
+      }
+    } catch {
+      // Ignore non-JSON lines (e.g. markers printed after hc connect).
+    }
+  }
+  return map;
+}
+
+/**
+ * Returns the `result` for `id` from `parseHcRpcResponses`, or throws
+ * `HerdrCommandError` if that RPC returned an `error` not in `ignoreKinds`.
+ */
+export function getHcRpcResult<T = unknown>(
+  responses: Map<string, HcRpcEnvelope>,
+  id: number | string,
+  options?: { ignoreKinds?: string[] },
+): T | undefined {
+  const msg = responses.get(String(id));
+  if (!msg) return undefined;
+  if (msg.error !== undefined && msg.error !== null) {
+    const rawKind =
+      typeof msg.error === "object"
+        ? (msg.error.data?.kind ??
+          (typeof msg.error.code === "string" ? msg.error.code : undefined))
+        : undefined;
+    if (rawKind && options?.ignoreKinds?.includes(rawKind)) {
+      return undefined;
+    }
+    throwFromRpcError(msg.error);
+  }
+  return msg.result as T;
+}
+
 /**
  * Parses a herdr CLI result. herdr prints JSON on stdout on success and a
  * JSON error on stderr with exit status 1.
@@ -251,9 +326,16 @@ export function parseHerdrResult(result: ScriptResult): unknown {
   const output = result.stdout.trim();
   if (!output) return {};
   try {
-    const parsed = JSON.parse(output) as { result?: unknown };
+    const parsed = JSON.parse(output) as {
+      result?: unknown;
+      error?: HcRpcErrorPayload | string;
+    };
+    if (parsed && typeof parsed === "object" && parsed.error) {
+      throwFromRpcError(parsed.error);
+    }
     return parsed.result ?? parsed;
-  } catch {
+  } catch (err) {
+    if (err instanceof HerdrCommandError) throw err;
     return { output };
   }
 }
@@ -289,13 +371,18 @@ function parseErrorJson(
     if (!trimmed.startsWith("{")) continue;
     try {
       const parsed = JSON.parse(trimmed) as {
-        error?: {
-          code?: string | number;
-          kind?: string;
-          message?: string;
-          data?: { kind?: string };
-        };
+        error?:
+          | string
+          | {
+              code?: string | number;
+              kind?: string;
+              message?: string;
+              data?: { kind?: string };
+            };
       };
+      if (typeof parsed.error === "string") {
+        return { message: parsed.error };
+      }
       if (parsed.error) {
         const rawCode =
           parsed.error.kind ??

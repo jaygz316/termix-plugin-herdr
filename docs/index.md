@@ -6,7 +6,7 @@ Herdr opens [herdr](https://herdr.dev), the terminal workspace manager for codin
 2. Install Herdr from the Plugins tab. It needs the SSH Terminal plugin, which Termix ships with.
 3. Press the robot button on a host, or choose Open in Herdr in the host's menu or the command palette.
 
-Herdr is on for every SSH host. To hide it for a host, choose between `herdr-core` (`hc`) and legacy `herdr`, or set a custom binary path or named session, edit the host and open the Herdr section. On `hc` hosts, Herdr renders a `herdr-app` sidebar (Spaces and Agents, mouse-resizable width and vertical split, with an instant filter bar and collapsible 44px icon rail), top tab bar with a `+` menu to launch agents or tabs, pane header bar (with split-pane switcher pills, click-to-copy `cwd`, inline approval keys and an inline quick-prompt bar) and bottom status bar (with one-click jump to the next waiting agent) around the terminal.
+Herdr is on for every SSH host. To hide it for a host, choose between `herdr-core` (`hc`) and legacy `herdr`, or set a custom binary path or named session, edit the host and open the Herdr section. On `hc` hosts, Herdr renders a `herdr-app` sidebar (Spaces and Agents, mouse-resizable width and vertical split, with an instant filter bar, row close actions and a collapsible 44px icon rail), top tab bar with close buttons and a `+` menu to launch agents or tabs, pane header bar (with split-pane switcher pills, per-pane and focused-pane close buttons, click-to-copy `cwd`, inline approval keys and an inline quick-prompt bar) and bottom status bar (with session switching and one-click jump to the next waiting agent) around the terminal.
 
 ## Touch as mouse
 
@@ -25,7 +25,7 @@ The layer only turns touch into mouse input while herdr has asked for the mouse.
 
 The bar under the terminal has Prefix (herdr's prefix key, Ctrl+B unless you changed it), Ctrl, Alt, Shift, Esc, Tab, Backspace, `/`, the arrows, Enter, Ctrl+C, Ctrl+D, Ctrl+Z, Ctrl+L, Page Up and Down, Home and End. Ctrl, Alt and Shift latch: press one, then a key on the bar, or type a character in the small box that appears.
 
-The second row runs herdr actions: the workspace and go to pickers, previous and next tab, new tab, split right, split down, zoom and the sidebar. Tab, split and zoom go through herdr's API, so they work whatever your keybindings are. The keyboard button opens your phone's keyboard.
+The second row runs herdr actions: the workspace and go to pickers, previous and next tab, new tab, split right, split down, zoom and the sidebar. On `hc` hosts, the Prefix key is hidden and Spaces, Go to and Sidebar drive the `herdr-app` sidebar and Navigator directly instead of sending tmux prefix bytes. Tab, split and zoom go through herdr's API, so they work whatever your keybindings are. The keyboard button opens your phone's keyboard.
 
 If you changed herdr's prefix in `config.toml`, set the same one in Settings, Herdr.
 

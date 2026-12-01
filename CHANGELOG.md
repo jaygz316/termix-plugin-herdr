@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.0.0
+
+### Changed
+
+- Migrated to Termix Plugin API v2 (`engine.api: "^2.0.0"`, `engine.termix: ">=26.11.2-0"`, `@termix-ssh/plugin-sdk` `^2.10.1`) for sandboxed plugin backend processes and framed frontends
+- Wrapped custom overlays (`+` New Menu and mobile Navigator sheet) in `ForeignOccluder` so they layer cleanly above the framed `terminal.view` component
+- Enabled `createMockCtx({ sandbox: true })` in backend tests and added `checkFrameApp` and `checkFrameViews` frame-compatibility checks in frontend tests
+
+## 1.4.1
+
+### Fixed
+
+- Closing panes now works across single-pane tabs, split panes, agent rows, desktop `herdr-app`, headless `hc` servers and linked remote machines (`<machine>/<pane>`), and automatically re-attaches the embedded terminal to the surviving focused terminal
+- `herdr-app do` action calls now pass the exact parameter schemas (`{ pane, confirmed: true }`, `{ id, confirmed: true }`, `{ pane, target | direction }`, `{ space, name, folder, argv }`), surface command errors as HTTP 422 instead of ignoring them, and fall back to headless `hc` mutations only when no `herdr-app` window is running
+- `hc connect` JSON-RPC error responses are parsed and checked on exit 0, with automatic optimistic-concurrency retry on `doc.set` conflicts and atomic `view.json` writes
+- Headless `hc` support for `pane.resize`, directional and target `pane.swap`, `pane.rename` label clearing, `pane.sendText` without trailing Enter, and git worktree create/remove
+- Snapshot pruning for dead or exited `hc` terminals, custom `herdr.label` pane titles, `view.json` attention acknowledgment (`seen`), and safe pane IDs for custom terminal names
+- Key bar in `hc` mode hides legacy tmux `Prefix` and wires `Spaces`, `Go to` and `Sidebar` buttons to the `herdr-app` sidebar and Navigator instead of sending `\x02` sequences into raw PTYs
+- Top tab bar `+` menu no longer clips inside horizontal scroll containers, close buttons appear on single-pane and single-tab headers as well as split-pane pills and sidebar agent rows, and touch/keyboard focus reveals row actions
+
 ## 1.4.0
 
 ### Added

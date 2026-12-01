@@ -17,6 +17,7 @@ import {
 } from "@termix-ssh/plugin-sdk/frontend";
 import {
   EmptyState,
+  ForeignOccluder,
   ListBadge,
   ListRowAction,
   PanelShell,
@@ -55,6 +56,7 @@ import {
   type SidebarMode,
 } from "./HerdrAppSidebar";
 import { HerdrAppStatusBar, HerdrAppTabBar } from "./HerdrAppTabBar";
+import { HerdrSplitGrid, type TerminalHandleLike } from "./HerdrSplitGrid";
 import { KeyBar, type KeyBarActions } from "./KeyBar";
 import { Navigator } from "./Navigator";
 import {
@@ -63,14 +65,6 @@ import {
   readTerminalGrid,
 } from "./terminal-input";
 import { TouchMouseLayer } from "./TouchMouseLayer";
-
-/** What the SSH Terminal plugin's "terminal.view" hands back. */
-interface TerminalHandleLike {
-  sendInput: (data: string) => void;
-  subscribeOutput: (listener: (data: string) => void) => () => void;
-  focus: () => void;
-  getApplicationCursorKeysMode: () => boolean;
-}
 
 const POLL_OPEN_MS = 2500;
 const POLL_CLOSED_MS = 8000;
@@ -119,7 +113,7 @@ function resolveFocusTerminalId(
     const pane =
       snapshot.panes.find((p) => p.pane_id === paneId) ??
       snapshot.agents.find((a) => a.pane_id === paneId);
-    return pane?.terminal_id ?? (paneId || null);
+    return pane?.terminal_id ?? null;
   }
   if (action === "tab.focus") {
     const tabId = typeof params?.tabId === "string" ? params.tabId : "";
@@ -272,9 +266,17 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
     }
   }, [navigatorWidth]);
 
+  const navResizeCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => {
+      navResizeCleanupRef.current?.();
+    };
+  }, []);
+
   const startNavigatorResize = useCallback(
     (event: React.MouseEvent) => {
       event.preventDefault();
+      navResizeCleanupRef.current?.();
       const startX = event.clientX;
       const startW = navigatorWidth;
       const onMove = (moveEvent: MouseEvent) => {
@@ -283,16 +285,24 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
           Math.min(MAX_NAVIGATOR_WIDTH, Math.max(MIN_NAVIGATOR_WIDTH, next)),
         );
       };
-      const onUp = () => {
+      const cleanup = () => {
         window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
+        window.removeEventListener("mouseup", cleanup);
+        if (navResizeCleanupRef.current === cleanup) {
+          navResizeCleanupRef.current = null;
+        }
       };
+      navResizeCleanupRef.current = cleanup;
       window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
+      window.addEventListener("mouseup", cleanup);
     },
     [navigatorWidth],
   );
   const [state, setState] = useState<HerdrState | null>(null);
+  const terminalMountedRef = useRef(false);
+  terminalMountedRef.current = state !== null;
+  const lastSnapFocusedTermRef = useRef<string | null>(null);
+  const pendingAttachedTermRef = useRef<string | null>(null);
   const snapshotRef = useRef<HerdrSnapshot | null>(null);
   const prevAgentStatusRef = useRef<Map<string, AgentStatus> | null>(null);
   snapshotRef.current =
@@ -308,6 +318,7 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
   const [instanceId, setInstanceId] = useState(
     () => (tab.instanceId as string | undefined) ?? newInstanceId(),
   );
+  const [reattachNonce, setReattachNonce] = useState(0);
   const [handle, setHandle] = useState<TerminalHandleLike | null>(null);
   // A restored tab reattaches to a session where herdr already turned the
   // mouse on, and that output is not sent again.
@@ -328,11 +339,40 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
     [handleRef],
   );
 
+  const showSplitGridRef = useRef(false);
+  const splitTermIdsRef = useRef(new Set<string>());
+
+  const switchHcTerminal = useCallback(
+    (nextTerm: string | null, isExplicit = false) => {
+      pendingAttachedTermRef.current = isExplicit ? nextTerm : null;
+      attachedTerminalRef.current = nextTerm;
+      setAttachedTerminalId(nextTerm);
+      if (
+        showSplitGridRef.current &&
+        nextTerm &&
+        splitTermIdsRef.current.has(nextTerm)
+      ) {
+        return;
+      }
+      if (terminalMountedRef.current) {
+        setTerminalHandle(null);
+        setMouseWanted(false);
+        setInstanceId(newInstanceId());
+      }
+    },
+    [setTerminalHandle],
+  );
+
+  const [, setMouseModeTick] = useState(0);
+
   useEffect(() => {
     setMouseWanted(tracker.enabled);
     if (!handle) return;
     return handle.subscribeOutput((data) => {
-      if (tracker.feed(data)) setMouseWanted(tracker.enabled);
+      if (tracker.feed(data)) {
+        setMouseWanted(tracker.enabled);
+        setMouseModeTick((n) => n + 1);
+      }
     });
   }, [handle, tracker]);
 
@@ -354,13 +394,47 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
       const nextState = await api.state();
       if (nextState.available) {
         if (nextState.snapshot.runtime === "hc") {
-          const initialTerm = nextState.snapshot.focused_terminal_id ?? null;
-          if (runtimeRef.current !== "hc") {
-            setRuntime("hc");
-            setAttachedTerminalId(initialTerm);
-          } else if (!attachedTerminalRef.current && initialTerm) {
-            setAttachedTerminalId(initialTerm);
+          const liveTermIds = new Set<string>();
+          for (const pane of nextState.snapshot.panes) {
+            if (pane.terminal_id) liveTermIds.add(pane.terminal_id);
           }
+          for (const agent of nextState.snapshot.agents) {
+            if (agent.terminal_id) liveTermIds.add(agent.terminal_id);
+          }
+          const snapTerm = nextState.snapshot.focused_terminal_id ?? null;
+          const wasHc = runtimeRef.current === "hc";
+          if (!wasHc) {
+            runtimeRef.current = "hc";
+            setRuntime("hc");
+          }
+          const curTerm = attachedTerminalRef.current;
+          if (curTerm && liveTermIds.has(curTerm)) {
+            if (pendingAttachedTermRef.current === curTerm) {
+              pendingAttachedTermRef.current = null;
+            }
+          }
+          const curTermDead = Boolean(
+            curTerm &&
+            curTerm !== pendingAttachedTermRef.current &&
+            !liveTermIds.has(curTerm),
+          );
+          const serverFocusMoved = Boolean(
+            snapTerm &&
+            snapTerm !== lastSnapFocusedTermRef.current &&
+            snapTerm !== curTerm,
+          );
+          if (
+            !wasHc ||
+            (!curTerm && snapTerm) ||
+            curTermDead ||
+            serverFocusMoved
+          ) {
+            switchHcTerminal(snapTerm);
+          }
+          lastSnapFocusedTermRef.current = snapTerm;
+        } else if (runtimeRef.current !== "legacy") {
+          runtimeRef.current = "legacy";
+          setRuntime("legacy");
         }
         const prev = prevAgentStatusRef.current;
         const nextMap = new Map<string, AgentStatus>();
@@ -402,10 +476,16 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
         error: apiErrorMessage(err),
       });
     }
-  }, [api, hostId, t, toast]);
+  }, [api, hostId, switchHcTerminal, t, toast]);
 
   useEffect(() => {
-    if (!navigatorOpen || !Number.isFinite(hostId)) return;
+    if (
+      !(navigatorOpen || runtime === "hc") ||
+      !isVisible ||
+      !Number.isFinite(hostId)
+    ) {
+      return;
+    }
     let cancelled = false;
     void api
       .sessions()
@@ -420,7 +500,7 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
     return () => {
       cancelled = true;
     };
-  }, [navigatorOpen, hostId, api]);
+  }, [navigatorOpen, runtime, isVisible, hostId, api]);
 
   // Poll while visible: often with the navigator open, slowly otherwise so
   // the header can still flag agents that need you.
@@ -454,29 +534,23 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
             ? resolveFocusTerminalId(snapshotRef.current, action, params)
             : null;
         const response = (await api.action(action, params)) as
-          { result?: { terminal_id?: string } } | undefined;
+          | { terminal_id?: unknown; result?: { terminal_id?: unknown } }
+          | undefined;
         const returnedTerm =
-          typeof response?.result?.terminal_id === "string"
-            ? response.result.terminal_id
-            : null;
+          typeof response?.terminal_id === "string"
+            ? response.terminal_id
+            : typeof response?.result?.terminal_id === "string"
+              ? response.result.terminal_id
+              : null;
         const nextTerm = returnedTerm ?? predictedTerm;
-        if (nextTerm && nextTerm !== attachedTerminalRef.current) {
-          setAttachedTerminalId(nextTerm);
-          const nextCmd = herdrLaunchCommand(host, sessionOverride, {
-            runtime: "hc",
-            terminalId: nextTerm,
-          });
-          if (handle && nextCmd) {
-            handle.sendInput("\x1c");
-            window.setTimeout(() => {
-              handle.sendInput(`${nextCmd}\r`);
-            }, 60);
-          } else {
-            setHandle(null);
-            setInstanceId(newInstanceId());
-          }
+        if (
+          runtimeRef.current === "hc" &&
+          nextTerm &&
+          nextTerm !== attachedTerminalRef.current
+        ) {
+          switchHcTerminal(nextTerm, true);
         }
-        void refresh();
+        await refresh();
         return true;
       } catch (err) {
         if (
@@ -484,16 +558,40 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
           !params?.group &&
           apiHerdrCode(err) === "workspace_group_close_required"
         ) {
+          const wsId =
+            typeof params?.workspaceId === "string" ? params.workspaceId : "";
+          const wsName =
+            snapshotRef.current?.workspaces.find(
+              (ws) => ws.workspace_id === wsId,
+            )?.label || wsId;
           const ok = await confirm({
-            title: t("navigator.confirm.workspaceGroupClose"),
+            title: t("navigator.confirm.workspaceGroupClose", { name: wsName }),
             description: t("navigator.confirm.description"),
             confirmLabel: t("navigator.close"),
             destructive: true,
           });
           if (ok) {
             try {
-              await api.action("workspace.close", { ...params, group: true });
-              void refresh();
+              const retryRes = (await api.action("workspace.close", {
+                ...params,
+                group: true,
+              })) as
+                | { terminal_id?: unknown; result?: { terminal_id?: unknown } }
+                | undefined;
+              const retryTerm =
+                typeof retryRes?.terminal_id === "string"
+                  ? retryRes.terminal_id
+                  : typeof retryRes?.result?.terminal_id === "string"
+                    ? retryRes.result.terminal_id
+                    : null;
+              if (
+                runtimeRef.current === "hc" &&
+                retryTerm &&
+                retryTerm !== attachedTerminalRef.current
+              ) {
+                switchHcTerminal(retryTerm, true);
+              }
+              await refresh();
               return true;
             } catch (retryErr) {
               toast.error(apiErrorMessage(retryErr));
@@ -506,19 +604,38 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
         return false;
       }
     },
-    [api, confirm, handle, host, refresh, sessionOverride, t, toast],
+    [api, confirm, refresh, switchHcTerminal, t, toast],
   );
 
   const selectSession = useCallback(
     (nextSession: string) => {
       const normalized = nextSession === "default" ? "" : nextSession;
       if ((sessionOverride ?? configuredSession ?? "") === normalized) return;
+      const initialMode: HerdrRuntime | undefined =
+        configuredRuntimeMode === "hc"
+          ? "hc"
+          : configuredRuntimeMode === "legacy"
+            ? "legacy"
+            : undefined;
       setSessionOverride(normalized);
+      runtimeRef.current = initialMode;
+      setRuntime(initialMode);
+      attachedTerminalRef.current = null;
+      setAttachedTerminalId(null);
+      lastSnapFocusedTermRef.current = null;
+      pendingAttachedTermRef.current = null;
       setState(null);
-      setHandle(null);
+      setTerminalHandle(null);
+      setMouseWanted(false);
       setInstanceId(newInstanceId());
+      setReattachNonce((n) => n + 1);
     },
-    [sessionOverride, configuredSession],
+    [
+      sessionOverride,
+      configuredSession,
+      configuredRuntimeMode,
+      setTerminalHandle,
+    ],
   );
 
   /** The current snapshot, fetching one when there is none yet. */
@@ -531,17 +648,22 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
   const keyBarActions = useMemo<KeyBarActions>(() => {
     const withPane = (fn: (paneId: string) => void) => async () => {
       const snapshot = await currentSnapshot();
-      if (snapshot?.focused_pane_id) fn(snapshot.focused_pane_id);
+      const paneId =
+        snapshot?.focused_pane_id ?? snapshot?.panes[0]?.pane_id ?? null;
+      if (paneId) fn(paneId);
     };
     const stepTab = (step: number) => async () => {
       const snapshot = await currentSnapshot();
       if (!snapshot) return;
+      const wsId =
+        snapshot.focused_workspace_id ?? snapshot.workspaces[0]?.workspace_id;
       const tabs = snapshot.tabs
-        .filter((entry) => entry.workspace_id === snapshot.focused_workspace_id)
+        .filter((entry) => entry.workspace_id === wsId)
         .sort((a, b) => a.number - b.number);
       if (tabs.length < 2) return;
-      const index = tabs.findIndex(
-        (entry) => entry.tab_id === snapshot.focused_tab_id,
+      const index = Math.max(
+        0,
+        tabs.findIndex((entry) => entry.tab_id === snapshot.focused_tab_id),
       );
       const next = tabs[(index + step + tabs.length) % tabs.length];
       void run("tab.focus", { tabId: next.tab_id });
@@ -549,10 +671,11 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
     return {
       newTab: async () => {
         const snapshot = await currentSnapshot();
-        if (snapshot?.focused_workspace_id) {
-          void run("tab.create", {
-            workspaceId: snapshot.focused_workspace_id,
-          });
+        const wsId =
+          snapshot?.focused_workspace_id ??
+          snapshot?.workspaces[0]?.workspace_id;
+        if (wsId) {
+          void run("tab.create", { workspaceId: wsId });
         }
       },
       previousTab: stepTab(-1),
@@ -564,8 +687,21 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
         (paneId) => void run("pane.split", { paneId, direction: "down" }),
       ),
       zoom: withPane((paneId) => void run("pane.zoom", { paneId })),
+      toggleSpaces: () => {
+        if (isMobile) setNavigatorOpen((open) => !open);
+        else
+          setSidebarMode((cur) => (cur === "expanded" ? "rail" : "expanded"));
+      },
+      goTo: () => {
+        setNavigatorOpen(true);
+      },
+      toggleSidebar: () => {
+        if (isMobile) setNavigatorOpen((open) => !open);
+        else
+          setSidebarMode((cur) => (cur === "hidden" ? "expanded" : "hidden"));
+      },
     };
-  }, [currentSnapshot, run]);
+  }, [currentSnapshot, isMobile, run]);
 
   const send = useCallback((data: string) => handle?.sendInput(data), [handle]);
   const readGrid = useCallback(
@@ -637,6 +773,53 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
   const effectiveSidebarMode: SidebarMode =
     navigatorOpen && sidebarMode === "expanded" ? "rail" : sidebarMode;
 
+  const activeWsId =
+    snapshot?.focused_workspace_id ??
+    snapshot?.workspaces[0]?.workspace_id ??
+    null;
+  const focusedTab = snapshot
+    ? (snapshot.tabs.find(
+        (entry) =>
+          entry.workspace_id === activeWsId &&
+          entry.tab_id === snapshot.focused_tab_id,
+      ) ??
+      snapshot.tabs.find(
+        (entry) => entry.workspace_id === activeWsId && entry.focused,
+      ) ??
+      snapshot.tabs.find((entry) => entry.workspace_id === activeWsId))
+    : undefined;
+  const focusedLayout =
+    snapshot && focusedTab
+      ? snapshot.layouts.find((entry) => entry.tab_id === focusedTab.tab_id)
+      : undefined;
+  const tabPanes =
+    snapshot && focusedTab
+      ? snapshot.panes.filter((entry) => entry.tab_id === focusedTab.tab_id)
+      : [];
+  const focusedPaneId =
+    focusedLayout?.focused_pane_id ??
+    snapshot?.focused_pane_id ??
+    tabPanes.find((entry) => entry.focused)?.pane_id ??
+    tabPanes[0]?.pane_id ??
+    null;
+  const splitPaneCount =
+    focusedLayout?.panes.filter((lp) =>
+      Boolean(tabPanes.find((p) => p.pane_id === lp.pane_id)?.terminal_id),
+    ).length ?? 0;
+  const showSplitGrid = Boolean(
+    showHcChrome &&
+    !isMobile &&
+    focusedLayout &&
+    !focusedLayout.zoomed &&
+    splitPaneCount > 1,
+  );
+  showSplitGridRef.current = showSplitGrid;
+  splitTermIdsRef.current = new Set(
+    tabPanes
+      .map((p) => p.terminal_id)
+      .filter((id): id is string => Boolean(id)),
+  );
+
   return (
     <PanelShell
       icon={<Bot className="size-4" />}
@@ -680,8 +863,11 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
           <ListRowAction
             label={t("toolbar.reattach")}
             onClick={() => {
-              setHandle(null);
+              setTerminalHandle(null);
+              setMouseWanted(false);
               setInstanceId(newInstanceId());
+              setReattachNonce((n) => n + 1);
+              void refresh();
             }}
           >
             <RotateCw className="size-4" />
@@ -706,6 +892,7 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
               snapshot={snapshot}
               run={run}
               sidebarMode={isMobile ? "hidden" : effectiveSidebarMode}
+              isSplitGridVisible={showSplitGrid}
               onExpandSidebar={() => {
                 if (isMobile) setNavigatorOpen(true);
                 else setSidebarMode("expanded");
@@ -716,24 +903,41 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
             ref={terminalRef}
             className="relative min-h-0 flex-1 overflow-hidden"
           >
-            {state !== null && (
-              <TerminalView
-                key={instanceId}
-                handleRef={setTerminalHandle}
-                hostConfig={terminalHostConfig}
-                isVisible={isVisible}
-                title={host.name}
-                showTitle={false}
-                splitScreen={false}
-                executeCommand={launch}
-                disableAutoFocus={touchDevice}
-              />
-            )}
+            {state !== null &&
+              (showSplitGrid && focusedLayout ? (
+                <HerdrSplitGrid
+                  TerminalView={TerminalView}
+                  host={host}
+                  sessionOverride={sessionOverride}
+                  isVisible={isVisible}
+                  touchDevice={touchDevice}
+                  reattachNonce={reattachNonce}
+                  layout={focusedLayout}
+                  panes={tabPanes}
+                  focusedPaneId={focusedPaneId}
+                  run={run}
+                  onFocusedHandleChange={setTerminalHandle}
+                />
+              ) : (
+                <TerminalView
+                  key={instanceId}
+                  handleRef={setTerminalHandle}
+                  hostConfig={terminalHostConfig}
+                  isVisible={isVisible}
+                  title={host.name}
+                  showTitle={false}
+                  splitScreen={false}
+                  executeCommand={launch}
+                  disableAutoFocus={touchDevice}
+                />
+              ))}
             {layerActive && (
               <TouchMouseLayer
                 readGrid={readGrid}
                 send={send}
                 longPressMs={longPressMs}
+                motionEnabled={tracker.motionEnabled}
+                anyEventEnabled={tracker.anyEventEnabled}
               />
             )}
           </div>
@@ -741,6 +945,7 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
             <KeyBar
               send={send}
               prefix={prefix}
+              runtime={showHcChrome ? "hc" : "legacy"}
               appCursor={() => handle?.getApplicationCursorKeysMode() ?? false}
               showKeyboard={() => handle?.focus()}
               actions={keyBarActions}
@@ -756,9 +961,9 @@ export function HerdrTab({ tab, host, isVisible, handleRef }: TabProps) {
             />
           )}
           {navigatorOpen && isMobile && (
-            <div className="absolute inset-0 z-20 bg-background">
+            <ForeignOccluder className="absolute inset-0 z-20 bg-background">
               {navigator}
-            </div>
+            </ForeignOccluder>
           )}
         </div>
         {navigatorOpen && !isMobile && (

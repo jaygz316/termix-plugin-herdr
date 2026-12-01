@@ -2,6 +2,7 @@ import {
   DEFAULT_BINARY,
   SUPPORTED_AGENT_KINDS,
   isHcBinaryName,
+  isPaneId,
   type AgentStatus,
   type HerdrLayout,
   type HerdrMachineInfo,
@@ -12,100 +13,39 @@ import {
   type HerdrTab,
   type HerdrWorkspace,
 } from "../shared/herdr.js";
+import { getNodeTerminal } from "./hc-tree.js";
+import {
+  prefixMachineAddress,
+  splitMachineAddress,
+  type HcAppDocValue,
+  type HcAppLayoutNode,
+  type HcAppSpace,
+  type HcAttentionEntry,
+  type HcMachine,
+  type HcTerminal,
+  type HcViewJson,
+} from "./hc-types.js";
 import {
   NOT_FOUND_MARK,
   PREAMBLE,
+  checkHerdrResult,
   hcScriptHead,
   parseHerdrResult,
   shQuote,
   type ScriptResult,
 } from "./remote.js";
 
+export type {
+  HcAppDocValue as HcDocValue,
+  HcAppLayoutNode as HcDocLayoutNode,
+  HcAppSpace as HcDocSpace,
+  HcMachine,
+  HcTerminal,
+  HcViewJson as HcViewFile,
+};
+
 export const HC_STATE_MARKER = "__TERMIX_HC_STATE__";
 export const HC_VIEW_MARKER = "__TERMIX_HC_VIEW__";
-
-export interface HcTerminal {
-  address: string;
-  argv?: string[];
-  cols?: number;
-  rows?: number;
-  cwd?: string;
-  foreground?: {
-    argv?: string[];
-    cwd?: string;
-    name?: string;
-    pid?: number;
-  } | null;
-  keep?: boolean;
-  labels?: Record<string, string>;
-  name?: string | null;
-  parent?: string | null;
-  pid?: number | null;
-  reported?: boolean;
-  state?: string;
-  status?: {
-    app?: string;
-    msg?: string;
-    state?: string;
-  } | null;
-  title?: string;
-  turn?: number;
-}
-
-export interface HcMachine {
-  id?: string;
-  name: string;
-  host?: string;
-  target?: string;
-  state?: string;
-  temporary?: boolean;
-  version?: string | null;
-  why?: string | null;
-}
-
-export interface HcDocLayoutNode {
-  id?: string;
-  type?: "row" | "column" | "block" | "split" | "pane";
-  size?: { weight?: number };
-  content?: { terminal?: string };
-  terminalId?: string;
-  label?: string;
-  direction?: "right" | "down";
-  ratio?: number;
-  children?: HcDocLayoutNode[];
-  first?: HcDocLayoutNode;
-  second?: HcDocLayoutNode;
-}
-
-export interface HcDocTab {
-  id: string;
-  name?: string;
-  root?: HcDocLayoutNode;
-}
-
-export interface HcDocSpace {
-  id: string;
-  name?: string;
-  folder?: string;
-  tabs?: HcDocTab[];
-}
-
-export interface HcDocValue {
-  spaces?: HcDocSpace[];
-}
-
-export interface HcViewFile {
-  active?: string | null;
-  spaces?: Record<string, string>;
-  tabs?: Record<
-    string,
-    {
-      focused?: string | null;
-      zoomed?: string | null;
-      settled?: number | null;
-    }
-  >;
-}
 
 const AGENT_KIND_SET = new Set<string>(SUPPORTED_AGENT_KINDS);
 
@@ -138,16 +78,10 @@ function basename(path: string | undefined | null): string {
   return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
 }
 
-function splitMachineAddress(address: string): {
-  machine: string | null;
-  localId: string;
-} {
-  const slash = address.indexOf("/");
-  if (slash <= 0) return { machine: null, localId: address };
-  return {
-    machine: address.slice(0, slash),
-    localId: address.slice(slash + 1),
-  };
+function safePaneIdForAddress(address: string): string {
+  if (isPaneId(address)) return address;
+  const { machine, localId } = splitMachineAddress(address);
+  return prefixMachineAddress(machine, `pane-${localId}`);
 }
 
 function detectAgentName(term: HcTerminal): string | undefined {
@@ -159,11 +93,13 @@ function detectAgentName(term: HcTerminal): string | undefined {
   }
   const fgName = term.foreground?.name?.trim().toLowerCase() ?? "";
   if (AGENT_KIND_SET.has(fgName)) return fgName;
+  if (fgName === "cursor-agent") return "cursor";
 
   for (const arg of term.foreground?.argv ?? []) {
     const base = basename(arg)
       .toLowerCase()
       .replace(/-code$|-cli$/, "");
+    if (base === "cursor-agent") return "cursor";
     if (AGENT_KIND_SET.has(base)) return base;
   }
 
@@ -186,7 +122,10 @@ function detectAgentName(term: HcTerminal): string | undefined {
   return undefined;
 }
 
-function classifyTerminal(term: HcTerminal | undefined): {
+function classifyTerminal(
+  term: HcTerminal | undefined,
+  attention?: HcAttentionEntry,
+): {
   agent?: string;
   agent_status: AgentStatus;
   status_msg?: string | null;
@@ -209,6 +148,15 @@ function classifyTerminal(term: HcTerminal | undefined): {
     agent_status = "idle";
   }
 
+  // In herdr-app, "done" becomes "idle" once the user has looked at the pane.
+  if (
+    agent_status === "done" &&
+    attention?.word === "done" &&
+    attention.seen === true
+  ) {
+    agent_status = "idle";
+  }
+
   const pinned = Boolean(
     term.labels?.["herdr.pinned"] &&
     term.labels["herdr.pinned"] !== "false" &&
@@ -216,11 +164,15 @@ function classifyTerminal(term: HcTerminal | undefined): {
   );
   const seenTurn = Number(term.labels?.["herdr.seen"] ?? 0);
   const turn = typeof term.turn === "number" ? term.turn : 0;
-  const unseen =
-    (agent_status === "done" ||
-      agent_status === "blocked" ||
-      agent_status === "error") &&
-    turn > seenTurn;
+  const needsAttention =
+    agent_status === "done" ||
+    agent_status === "blocked" ||
+    agent_status === "error";
+  const unseen = needsAttention
+    ? attention !== undefined
+      ? !attention.seen
+      : turn > seenTurn
+    : false;
 
   return {
     ...(agent ? { agent } : {}),
@@ -238,8 +190,54 @@ interface LeafSpec {
   rect: HerdrRect;
 }
 
+/**
+ * Removes leaves whose assigned terminal has exited so dead shells do not
+ * leave uncloseable ghost panes when `herdr-app` is closed.
+ */
+function pruneDeadLeaves(
+  node: HcAppLayoutNode | undefined,
+  machine: string | null,
+  liveAddresses: Set<string>,
+): HcAppLayoutNode | undefined {
+  if (!node) return undefined;
+  if (
+    (node.type === "row" || node.type === "column") &&
+    Array.isArray(node.children) &&
+    node.children.length > 0
+  ) {
+    const kept = node.children
+      .filter(Boolean)
+      .map((child) => pruneDeadLeaves(child, machine, liveAddresses))
+      .filter((child): child is HcAppLayoutNode => Boolean(child));
+    if (kept.length === 0) return undefined;
+    if (kept.length === 1) {
+      const only = kept[0]!;
+      return node.size ? { ...only, size: node.size } : only;
+    }
+    return { ...node, children: kept };
+  }
+  if (node.type === "split" || node.first || node.second) {
+    const first = node.first
+      ? pruneDeadLeaves(node.first, machine, liveAddresses)
+      : undefined;
+    const second = node.second
+      ? pruneDeadLeaves(node.second, machine, liveAddresses)
+      : undefined;
+    if (!first && !second) return undefined;
+    if (!first)
+      return node.size && second ? { ...second, size: node.size } : second;
+    if (!second) return node.size ? { ...first, size: node.size } : first;
+    return { ...node, first, second };
+  }
+  const term = getNodeTerminal(node);
+  if (term && !liveAddresses.has(prefixMachineAddress(machine, term))) {
+    return undefined;
+  }
+  return node;
+}
+
 function walkLayoutNode(
-  node: HcDocLayoutNode | undefined,
+  node: HcAppLayoutNode | undefined,
   rect: HerdrRect,
   fallbackId: string,
 ): LeafSpec[] {
@@ -260,7 +258,7 @@ function walkLayoutNode(
     let offset = 0;
     for (let i = 0; i < children.length; i++) {
       const isLast = i === children.length - 1;
-      const ratio = weights[i] / total;
+      const ratio = weights[i]! / total;
       if (node.type === "row") {
         const width = isLast
           ? Math.max(1, rect.width - offset)
@@ -290,7 +288,11 @@ function walkLayoutNode(
     return out;
   }
 
-  if (node.type === "split" && node.first && node.second) {
+  if (
+    (node.type === "split" || node.first || node.second) &&
+    node.first &&
+    node.second
+  ) {
     const ratio = Math.max(0.1, Math.min(0.9, Number(node.ratio ?? 0.5)));
     if (node.direction !== "down") {
       const firstW = Math.max(1, Math.round(rect.width * ratio));
@@ -334,7 +336,7 @@ function walkLayoutNode(
     ];
   }
 
-  const terminalId = node.content?.terminal ?? node.terminalId;
+  const terminalId = getNodeTerminal(node);
   const paneId = node.id || terminalId || fallbackId;
   return [
     {
@@ -362,7 +364,8 @@ function hcCollectCommands(binVar: string, session: string): string[] {
     "rc=$?",
     'if [ "$rc" -ne 0 ]; then exit "$rc"; fi',
     `printf '\\n%s\\n' ${shQuote(HC_VIEW_MARKER)}`,
-    'if [ -f "$HOME/.config/herdr-app/view.json" ]; then cat "$HOME/.config/herdr-app/view.json"; fi',
+    'view_file="${HERDR_APP_HOME:-$HOME/.config/herdr-app}/view.json"',
+    'if [ -f "$view_file" ]; then cat "$view_file"; fi',
   ];
 }
 
@@ -425,12 +428,14 @@ function makePaneFromTerminal(
   focused: boolean,
   term: HcTerminal | undefined,
   explicitLabel?: string,
+  attention?: HcAttentionEntry,
 ): HerdrPane {
-  const classified = classifyTerminal(term);
+  const classified = classifyTerminal(term, attention);
   const { machine } = term
     ? splitMachineAddress(term.address)
     : splitMachineAddress(paneId);
-  const label = explicitLabel || term?.name || undefined;
+  const label =
+    term?.labels?.["herdr.label"] || explicitLabel || term?.name || undefined;
   return {
     pane_id: paneId,
     tab_id: tabId,
@@ -449,23 +454,30 @@ function makePaneFromTerminal(
     ...(machine ? { machine } : {}),
     ...(typeof term?.turn === "number" ? { turn: term.turn } : {}),
     ...(classified.unseen ? { unseen: true } : {}),
+    ...(term?.keep ? { keep: true } : {}),
   };
 }
 
 function deriveSpaceLabel(
-  space: HcDocSpace,
+  space: HcAppSpace,
   spaceTabs: HerdrTab[],
   spacePanes: HerdrPane[],
+  machine: string | null,
 ): string {
   const explicit = space.name?.trim();
   if (explicit) return explicit;
   for (const p of spacePanes) {
     const fgBase = basename(p.foreground_cwd);
-    if (fgBase && p.foreground_cwd !== space.folder) return fgBase;
+    if (fgBase && p.foreground_cwd !== space.folder) {
+      return machine ? `${machine}: ${fgBase}` : fgBase;
+    }
   }
   const firstTab = spaceTabs[0]?.label?.trim();
-  if (firstTab && !/^\d+$/.test(firstTab)) return firstTab;
-  return basename(space.folder) || "space";
+  if (firstTab && !/^\d+$/.test(firstTab)) {
+    return machine ? `${machine}: ${firstTab}` : firstTab;
+  }
+  const base = basename(space.folder) || "space";
+  return machine ? `${machine}: ${base}` : base;
 }
 
 /**
@@ -476,8 +488,9 @@ export function synthesizeHcSnapshot(
   serverStatus: { version?: string; core?: { name?: string } } | undefined,
   terminalList:
     { terminals?: HcTerminal[]; machines?: HcMachine[] } | undefined,
-  docValue: HcDocValue | null | undefined,
-  view: HcViewFile | null | undefined,
+  docValue: HcAppDocValue | null | undefined,
+  view: HcViewJson | null | undefined,
+  remoteDocs?: Record<string, HcAppDocValue | null>,
 ): HerdrSnapshot {
   const version = serverStatus?.version ?? "0.1.0";
   const allTerminals = Array.isArray(terminalList?.terminals)
@@ -485,8 +498,17 @@ export function synthesizeHcSnapshot(
     : [];
   const liveTerminals = allTerminals.filter((t) => t.state === "live");
   const terminalByAddress = new Map<string, HcTerminal>();
+  const liveAddressSet = new Set<string>();
   for (const t of liveTerminals) {
     terminalByAddress.set(t.address, t);
+    liveAddressSet.add(t.address);
+  }
+
+  const connectedMachines = new Set<string>();
+  for (const m of terminalList?.machines ?? []) {
+    if (m.state === "connected" && !m.temporary) {
+      connectedMachines.add(m.name);
+    }
   }
 
   const assignedTerminals = new Set<string>();
@@ -495,98 +517,167 @@ export function synthesizeHcSnapshot(
   const panes: HerdrPane[] = [];
   const layouts: HerdrLayout[] = [];
 
-  const docSpaces = Array.isArray(docValue?.spaces) ? docValue.spaces : [];
+  const appendDocSpaces = (
+    machine: string | null,
+    docSpaces: HcAppSpace[],
+    canPruneDead: boolean,
+  ) => {
+    for (const space of docSpaces) {
+      if (!space?.id) continue;
+      const wsId = prefixMachineAddress(machine, space.id);
+      const rawTabs = Array.isArray(space.tabs) ? space.tabs : [];
+      const wsTabs: HerdrTab[] = [];
+      const wsPanes: HerdrPane[] = [];
 
-  for (const space of docSpaces) {
-    if (!space?.id) continue;
-    const wsId = space.id;
-    const rawTabs = Array.isArray(space.tabs) ? space.tabs : [];
-    const wsTabs: HerdrTab[] = [];
-    const wsPanes: HerdrPane[] = [];
+      for (let tIdx = 0; tIdx < rawTabs.length; tIdx++) {
+        const rawTab = rawTabs[tIdx];
+        if (!rawTab?.id) continue;
+        const localTabId = rawTab.id;
+        const tabId = prefixMachineAddress(machine, localTabId);
+        const area: HerdrRect = { x: 0, y: 0, width: 100, height: 40 };
 
-    for (let tIdx = 0; tIdx < rawTabs.length; tIdx++) {
-      const rawTab = rawTabs[tIdx];
-      if (!rawTab?.id) continue;
-      const tabId = rawTab.id;
-      const area: HerdrRect = { x: 0, y: 0, width: 100, height: 40 };
-      const leaves = walkLayoutNode(rawTab.root, area, `${tabId}:p0`);
-      const tabView = view?.tabs?.[tabId];
-      const desiredFocus = tabView?.focused ?? null;
-      const focusedLeafId =
-        leaves.find((l) => l.paneId === desiredFocus)?.paneId ??
-        leaves[0]?.paneId ??
-        "";
+        const effectiveRoot =
+          canPruneDead && rawTab.root
+            ? pruneDeadLeaves(rawTab.root, machine, liveAddressSet)
+            : rawTab.root;
+        if (canPruneDead && rawTab.root && !effectiveRoot) {
+          // Every leaf in this tab belonged to an exited terminal.
+          continue;
+        }
 
-      const tabPanes: HerdrPane[] = [];
-      for (const leaf of leaves) {
-        const term = leaf.terminalId
-          ? terminalByAddress.get(leaf.terminalId)
-          : undefined;
-        if (leaf.terminalId) assignedTerminals.add(leaf.terminalId);
-        const pane = makePaneFromTerminal(
-          leaf.paneId,
-          tabId,
-          wsId,
-          leaf.paneId === focusedLeafId,
-          term,
-          leaf.label,
+        const rawLeaves = walkLayoutNode(
+          effectiveRoot,
+          area,
+          `${localTabId}:p0`,
         );
-        tabPanes.push(pane);
-        panes.push(pane);
-        wsPanes.push(pane);
+        const leaves = rawLeaves.map((leaf) => {
+          const fullTerm = leaf.terminalId
+            ? prefixMachineAddress(machine, leaf.terminalId)
+            : undefined;
+          const rawFullPaneId = prefixMachineAddress(machine, leaf.paneId);
+          return {
+            ...leaf,
+            paneId: safePaneIdForAddress(rawFullPaneId),
+            ...(fullTerm ? { terminalId: fullTerm } : {}),
+          };
+        });
+
+        const tabView = view?.tabs?.[tabId];
+        const desiredFocus = tabView?.focused ?? null;
+        const focusedLeafId =
+          leaves.find((l) => l.paneId === desiredFocus)?.paneId ??
+          leaves[0]?.paneId ??
+          "";
+
+        const tabPanes: HerdrPane[] = [];
+        for (const leaf of leaves) {
+          const term = leaf.terminalId
+            ? terminalByAddress.get(leaf.terminalId)
+            : undefined;
+          if (leaf.terminalId) assignedTerminals.add(leaf.terminalId);
+          const pane = makePaneFromTerminal(
+            leaf.paneId,
+            tabId,
+            wsId,
+            leaf.paneId === focusedLeafId,
+            term,
+            leaf.label,
+            leaf.terminalId ? view?.attention?.[leaf.terminalId] : undefined,
+          );
+          tabPanes.push(pane);
+          panes.push(pane);
+          wsPanes.push(pane);
+        }
+
+        const zoomedId = tabView?.zoomed ?? null;
+        const isZoomed = Boolean(
+          zoomedId &&
+          leaves.length > 1 &&
+          leaves.some((l) => l.paneId === zoomedId),
+        );
+
+        layouts.push({
+          tab_id: tabId,
+          workspace_id: wsId,
+          area,
+          focused_pane_id: focusedLeafId,
+          zoomed: isZoomed,
+          panes: leaves.map((leaf) => ({
+            pane_id: leaf.paneId,
+            focused: leaf.paneId === focusedLeafId,
+            rect: leaf.rect,
+          })),
+        });
+
+        const tabNumber = wsTabs.length + 1;
+        const tabObj: HerdrTab = {
+          tab_id: tabId,
+          workspace_id: wsId,
+          label: rawTab.name?.trim() || String(tabNumber),
+          number: tabNumber,
+          focused: false,
+          agent_status: aggregateStatus(tabPanes.map((p) => p.agent_status)),
+          pane_count: tabPanes.length,
+          ...(tabView?.settled ? { settled: true } : {}),
+        };
+        tabs.push(tabObj);
+        wsTabs.push(tabObj);
       }
 
-      layouts.push({
-        tab_id: tabId,
-        workspace_id: wsId,
-        area,
-        focused_pane_id: focusedLeafId,
-        zoomed: Boolean(tabView?.zoomed),
-        panes: leaves.map((leaf) => ({
-          pane_id: leaf.paneId,
-          focused: leaf.paneId === focusedLeafId,
-          rect: leaf.rect,
-        })),
-      });
+      if (rawTabs.length > 0 && wsTabs.length === 0) {
+        continue;
+      }
 
-      const tabObj: HerdrTab = {
-        tab_id: tabId,
+      const desiredTabId = view?.spaces?.[wsId];
+      const activeTabId =
+        wsTabs.find((t) => t.tab_id === desiredTabId)?.tab_id ??
+        wsTabs.find((t) => !t.settled)?.tab_id ??
+        wsTabs[0]?.tab_id ??
+        "";
+      for (const t of wsTabs) {
+        t.focused = t.tab_id === activeTabId;
+      }
+
+      const worktreeMatch = space.folder?.match(
+        /\/\.herdr\/worktrees\/[^/]+\/([^/]+)\/?$/,
+      );
+
+      workspaces.push({
         workspace_id: wsId,
-        label: rawTab.name?.trim() || String(tIdx + 1),
-        number: tIdx + 1,
+        label: deriveSpaceLabel(space, wsTabs, wsPanes, machine),
+        number: workspaces.length + 1,
         focused: false,
-        agent_status: aggregateStatus(tabPanes.map((p) => p.agent_status)),
-        pane_count: tabPanes.length,
-      };
-      tabs.push(tabObj);
-      wsTabs.push(tabObj);
+        active_tab_id: activeTabId,
+        agent_status: aggregateStatus(wsPanes.map((p) => p.agent_status)),
+        pane_count: wsPanes.length,
+        tab_count: wsTabs.length,
+        machine,
+        ...(space.folder ? { folder: space.folder } : {}),
+        ...(worktreeMatch
+          ? {
+              worktree: {
+                branch: worktreeMatch[1],
+                path: space.folder,
+              },
+            }
+          : {}),
+      });
     }
+  };
 
-    const desiredTabId = view?.spaces?.[wsId];
-    const activeTabId =
-      wsTabs.find((t) => t.tab_id === desiredTabId)?.tab_id ??
-      wsTabs[0]?.tab_id ??
-      "";
-    for (const t of wsTabs) {
-      t.focused = t.tab_id === activeTabId;
+  const localSpaces = Array.isArray(docValue?.spaces) ? docValue.spaces : [];
+  appendDocSpaces(null, localSpaces, true);
+
+  if (remoteDocs) {
+    for (const [machine, rDoc] of Object.entries(remoteDocs)) {
+      if (rDoc && Array.isArray(rDoc.spaces) && rDoc.spaces.length > 0) {
+        appendDocSpaces(machine, rDoc.spaces, connectedMachines.has(machine));
+      }
     }
-
-    workspaces.push({
-      workspace_id: wsId,
-      label: deriveSpaceLabel(space, wsTabs, wsPanes),
-      number: workspaces.length + 1,
-      focused: false,
-      active_tab_id: activeTabId,
-      agent_status: aggregateStatus(wsPanes.map((p) => p.agent_status)),
-      pane_count: wsPanes.length,
-      tab_count: wsTabs.length,
-      machine: null,
-      ...(space.folder ? { folder: space.folder } : {}),
-    });
   }
 
-  // Group remaining live top-level terminals (including remote machines like
-  // ucloud/t4 that carry herdr.space / herdr.tab labels, or standalone shells).
+  // Group remaining live top-level terminals (including remote machines whose
+  // doc was not read or standalone shells started via `hc run`).
   const remoteSpaces = new Map<
     string,
     {
@@ -619,20 +710,12 @@ export function synthesizeHcSnapshot(
     const whereTab = whereParts.slice(1).join(" / ").trim();
 
     const wsId = rawSpaceId
-      ? machine && !rawSpaceId.startsWith(`${machine}/`)
-        ? `${machine}/${rawSpaceId}`
-        : rawSpaceId
-      : machine
-        ? `${machine}/space-terminals`
-        : "space-terminals";
+      ? prefixMachineAddress(machine, rawSpaceId)
+      : prefixMachineAddress(machine, "space-terminals");
 
     const tabId = rawTabId
-      ? machine && !rawTabId.startsWith(`${machine}/`)
-        ? `${machine}/${rawTabId}`
-        : rawTabId
-      : machine
-        ? `${machine}/tab-${localId}`
-        : `tab-${localId}`;
+      ? prefixMachineAddress(machine, rawTabId)
+      : prefixMachineAddress(machine, `tab-${localId}`);
 
     let group = remoteSpaces.get(wsId);
     if (!group) {
@@ -644,7 +727,7 @@ export function synthesizeHcSnapshot(
         wsId,
         machine,
         label: machine ? `${machine}: ${baseLabel}` : baseLabel,
-        folder: term.cwd,
+        folder: term.cwd ?? undefined,
         tabs: new Map(),
       };
       remoteSpaces.set(wsId, group);
@@ -676,7 +759,7 @@ export function synthesizeHcSnapshot(
       const layoutPanes: HerdrLayout["panes"] = [];
 
       for (let i = 0; i < tabGroup.terms.length; i++) {
-        const term = tabGroup.terms[i];
+        const term = tabGroup.terms[i]!;
         const x = Math.round((100 * i) / count);
         const nextX =
           i === count - 1 ? 100 : Math.round((100 * (i + 1)) / count);
@@ -688,11 +771,13 @@ export function synthesizeHcSnapshot(
         };
         const focused = i === 0;
         const pane = makePaneFromTerminal(
-          term.address,
+          safePaneIdForAddress(term.address),
           tabGroup.tabId,
           group.wsId,
           focused,
           term,
+          undefined,
+          view?.attention?.[term.address],
         );
         tabPanes.push(pane);
         panes.push(pane);
@@ -767,11 +852,13 @@ export function synthesizeHcSnapshot(
     if (assignedTerminals.has(term.address) || !term.parent) continue;
     const parentPane = panes.find((p) => p.terminal_id === term.parent);
     const subPane = makePaneFromTerminal(
-      term.address,
+      safePaneIdForAddress(term.address),
       parentPane?.tab_id ?? focusedTabId ?? "tab-sub",
       parentPane?.workspace_id ?? focusedWs?.workspace_id ?? "space-sub",
       false,
       term,
+      undefined,
+      view?.attention?.[term.address],
     );
     if (!subPane.agent) subPane.agent = "subagent";
     agents.push(subPane);
@@ -804,16 +891,20 @@ export function synthesizeHcSnapshot(
   };
 }
 
-/**
- * Parses the output of `buildStateScript`: either an `hc` state dump starting
- * with `HC_STATE_MARKER` or a legacy `herdr api snapshot` JSON reply.
- */
-export function parseStateOutput(result: ScriptResult): HerdrSnapshot | null {
-  if (!result.stdout.startsWith(HC_STATE_MARKER)) {
-    const parsed = parseHerdrResult(result) as { snapshot?: HerdrSnapshot };
-    return parsed?.snapshot && Array.isArray(parsed.snapshot.workspaces)
-      ? parsed.snapshot
-      : null;
+export interface ParsedHcStateParts {
+  serverStatus?: { version?: string; core?: { name?: string } };
+  terminalList?: { terminals?: HcTerminal[]; machines?: HcMachine[] };
+  docValue?: HcAppDocValue | null;
+  view: HcViewJson | null;
+  connectedMachines: string[];
+}
+
+export function extractHcStateParts(
+  result: ScriptResult,
+): ParsedHcStateParts | null {
+  if (!result.stdout.startsWith(HC_STATE_MARKER)) return null;
+  if (result.code !== 0) {
+    checkHerdrResult(result);
   }
 
   const body = result.stdout.slice(HC_STATE_MARKER.length).replace(/^\n/, "");
@@ -822,7 +913,7 @@ export function parseStateOutput(result: ScriptResult): HerdrSnapshot | null {
   let serverStatus: { version?: string; core?: { name?: string } } | undefined;
   let terminalList:
     { terminals?: HcTerminal[]; machines?: HcMachine[] } | undefined;
-  let docValue: HcDocValue | null | undefined;
+  let docValue: HcAppDocValue | null | undefined;
 
   for (const line of (rpcPart ?? "").split("\n")) {
     const trimmed = line.trim();
@@ -843,7 +934,7 @@ export function parseStateOutput(result: ScriptResult): HerdrSnapshot | null {
           machines?: HcMachine[];
         };
       } else if (msg.id === 3 && msg.result && typeof msg.result === "object") {
-        const res = msg.result as { value?: HcDocValue | null };
+        const res = msg.result as { value?: HcAppDocValue | null };
         docValue = res.value ?? null;
       }
     } catch {
@@ -851,14 +942,49 @@ export function parseStateOutput(result: ScriptResult): HerdrSnapshot | null {
     }
   }
 
-  let view: HcViewFile | null = null;
+  let view: HcViewJson | null = null;
   if (viewPart && viewPart.trim().startsWith("{")) {
     try {
-      view = JSON.parse(viewPart.trim()) as HcViewFile;
+      view = JSON.parse(viewPart.trim()) as HcViewJson;
     } catch {
       view = null;
     }
   }
 
-  return synthesizeHcSnapshot(serverStatus, terminalList, docValue, view);
+  const connectedMachines = (terminalList?.machines ?? [])
+    .filter((m) => m.state === "connected" && !m.temporary && m.name)
+    .map((m) => m.name);
+
+  return {
+    serverStatus,
+    terminalList,
+    docValue,
+    view,
+    connectedMachines,
+  };
+}
+
+/**
+ * Parses the output of `buildStateScript`: either an `hc` state dump starting
+ * with `HC_STATE_MARKER` or a legacy `herdr api snapshot` JSON reply.
+ */
+export function parseStateOutput(
+  result: ScriptResult,
+  remoteDocs?: Record<string, HcAppDocValue | null>,
+): HerdrSnapshot | null {
+  const hcParts = extractHcStateParts(result);
+  if (!hcParts) {
+    const parsed = parseHerdrResult(result) as { snapshot?: HerdrSnapshot };
+    return parsed?.snapshot && Array.isArray(parsed.snapshot.workspaces)
+      ? parsed.snapshot
+      : null;
+  }
+
+  return synthesizeHcSnapshot(
+    hcParts.serverStatus,
+    hcParts.terminalList,
+    hcParts.docValue,
+    hcParts.view,
+    remoteDocs,
+  );
 }

@@ -26,30 +26,46 @@ export function normalizeRuntimeMode(value: unknown): HerdrRuntimeMode {
 // name), with an optional `<machine>/` prefix for linked remote machines.
 const MACHINE_PREFIX = "(?:[A-Za-z0-9_.-]{1,32}/)?";
 const WORKSPACE_RE = new RegExp(
-  `^${MACHINE_PREFIX}(?:w[0-9A-Za-z]{1,16}|sp[0-9a-f]{8,64}|space-[0-9A-Za-z_-]{1,32})$`,
+  `^${MACHINE_PREFIX}(?:w[0-9A-Za-z]{1,16}|sp[0-9a-f]{8,64}|space-[0-9A-Za-z_.-]{1,64})$`,
 );
 const TAB_RE = new RegExp(
-  `^${MACHINE_PREFIX}(?:w[0-9A-Za-z]{1,16}:t[0-9A-Za-z]{1,16}|tb[0-9a-f]{8,64}|tab-[0-9A-Za-z_-]{1,32})$`,
+  `^${MACHINE_PREFIX}(?:w[0-9A-Za-z]{1,16}:t[0-9A-Za-z]{1,16}|tb[0-9a-f]{8,64}|tab-[0-9A-Za-z_.-]{1,64})$`,
 );
 const PANE_RE = new RegExp(
-  `^${MACHINE_PREFIX}(?:w[0-9A-Za-z]{1,16}:p[0-9A-Za-z]{1,16}|p[0-9a-f]{8,64}|pane-[0-9A-Za-z_-]{1,32}|t[0-9a-z]{1,16})$`,
+  `^${MACHINE_PREFIX}(?:w[0-9A-Za-z]{1,16}:p[0-9A-Za-z]{1,16}|p[0-9a-f]{8,64}|pane-[0-9A-Za-z_.-]{1,64}|(?:tb[0-9a-f]{8,64}|tab-[0-9A-Za-z_.-]{1,64}):p[0-9]+(?::[0-9]+)*|t[0-9a-z]{1,16})$`,
 );
 const TERMINAL_RE = new RegExp(
-  `^${MACHINE_PREFIX}(?:t[0-9a-z]{1,16}|[a-z0-9][a-z0-9_-]{0,31})$`,
+  `^${MACHINE_PREFIX}(?:t[0-9a-z]{1,16}|[a-z0-9][a-z0-9_.-]{0,31})$`,
 );
+const LEGACY_ENTITY_RE =
+  /^(?:w[0-9][0-9A-Za-z]{0,15}|w[0-9A-Za-z]{1,16}:[tp][0-9A-Za-z]{1,16})$/;
 // Typed into a shell and passed to sh unquoted, so keep it to characters no
 // shell treats specially. A leading ~/ is expanded by the caller.
 const BINARY_RE = /^~?[A-Za-z0-9_./+-]{1,255}$/;
 const SESSION_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const MACHINE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/;
+const TEMPLATE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
 export const isWorkspaceId = (value: unknown): value is string =>
-  typeof value === "string" && WORKSPACE_RE.test(value);
+  typeof value === "string" &&
+  !value.includes("..") &&
+  WORKSPACE_RE.test(value);
 export const isTabId = (value: unknown): value is string =>
-  typeof value === "string" && TAB_RE.test(value);
+  typeof value === "string" && !value.includes("..") && TAB_RE.test(value);
 export const isPaneId = (value: unknown): value is string =>
-  typeof value === "string" && PANE_RE.test(value);
+  typeof value === "string" && !value.includes("..") && PANE_RE.test(value);
 export const isTerminalId = (value: unknown): value is string =>
-  typeof value === "string" && TERMINAL_RE.test(value);
+  typeof value === "string" && !value.includes("..") && TERMINAL_RE.test(value);
+export const isMachineName = (value: unknown): value is string =>
+  typeof value === "string" &&
+  !value.includes("..") &&
+  MACHINE_NAME_RE.test(value);
+export const isTemplateName = (value: unknown): value is string =>
+  typeof value === "string" &&
+  !value.includes("..") &&
+  TEMPLATE_NAME_RE.test(value);
+export const isLegacyEntityId = (value: string): boolean =>
+  LEGACY_ENTITY_RE.test(value);
 
 /** Whether a configured binary path points straight to herdr-core (hc). */
 export function isHcBinaryName(binary: string): boolean {
@@ -170,6 +186,8 @@ export interface HerdrTab {
   focused: boolean;
   agent_status: AgentStatus;
   pane_count: number;
+  /** True when the tab is settled (archived out of the active tab strip while still running). */
+  settled?: boolean;
 }
 
 export interface HerdrPane {
@@ -197,6 +215,8 @@ export interface HerdrPane {
   turn?: number;
   /** True when the agent finished or blocked since the user last looked. */
   unseen?: boolean;
+  /** True when hc keep is enabled (restarts as a shell on exit/signal). */
+  keep?: boolean;
 }
 
 export interface HerdrLayout {
@@ -236,6 +256,47 @@ export interface HerdrSessionInfo {
   name: string;
   running?: boolean;
   attached?: number;
+}
+
+export interface HerdrTemplateInfo {
+  name: string;
+  description?: string;
+  command?: string[];
+}
+
+export interface HerdrGitChange {
+  path: string;
+  indexStatus: string;
+  workTreeStatus: string;
+  origPath?: string;
+}
+
+export interface HerdrGitChangesResponse {
+  isGitRepo: boolean;
+  cwd: string;
+  branch?: string;
+  ahead?: number;
+  behind?: number;
+  changes: HerdrGitChange[];
+  diff?: string;
+  diffPath?: string;
+}
+
+export interface HerdrFileEntry {
+  name: string;
+  path: string;
+  kind: "dir" | "file" | "symlink" | "other";
+  size?: number;
+}
+
+export interface HerdrFilesResponse {
+  cwd: string;
+  entries?: HerdrFileEntry[];
+  file?: {
+    path: string;
+    content: string;
+    truncated?: boolean;
+  };
 }
 
 /** Why herdr could not be reached, for the UI to explain. */

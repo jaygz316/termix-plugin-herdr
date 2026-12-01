@@ -135,6 +135,18 @@ describe("MouseModeTracker", () => {
     tracker.feed("\x1b[?1000l");
     expect(tracker.enabled).toBe(false);
   });
+
+  it("tracks motion/anyEvent modes and resets on DECSTR soft reset", () => {
+    const tracker = new MouseModeTracker(false);
+    tracker.feed("\x1b[?1003h");
+    expect(tracker.enabled).toBe(true);
+    expect(tracker.motionEnabled).toBe(true);
+    expect(tracker.anyEventEnabled).toBe(true);
+    expect(tracker.feed("\x1b[!p")).toBe(true);
+    expect(tracker.enabled).toBe(false);
+    expect(tracker.motionEnabled).toBe(false);
+    expect(tracker.anyEventEnabled).toBe(false);
+  });
 });
 
 describe("keys", () => {
@@ -156,11 +168,16 @@ describe("keys", () => {
 
   it("encodes the other keys", () => {
     expect(keyBytes("esc", NONE, false)).toBe("\x1b");
+    expect(keyBytes("esc", { ...NONE, alt: true }, false)).toBe("\x1b\x1b");
     expect(keyBytes("tab", NONE, false)).toBe("\t");
     expect(keyBytes("tab", { ...NONE, shift: true }, false)).toBe("\x1b[Z");
+    expect(keyBytes("tab", { ...NONE, alt: true, shift: true }, false)).toBe(
+      "\x1b\x1b[Z",
+    );
     expect(keyBytes("shiftTab", NONE, false)).toBe("\x1b[Z");
     expect(keyBytes("backspace", NONE, false)).toBe("\x7f");
     expect(keyBytes("slash", NONE, false)).toBe("/");
+    expect(keyBytes("slash", { ...NONE, ctrl: true }, false)).toBe("\x1f");
     expect(keyBytes("enter", { ...NONE, alt: true }, false)).toBe("\x1b\r");
     expect(keyBytes("ctrlC", NONE, false)).toBe("\x03");
     expect(keyBytes("ctrlZ", NONE, false)).toBe("\x1a");

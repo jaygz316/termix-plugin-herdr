@@ -222,6 +222,15 @@ export function HerdrAppSidebar({
   );
   const [draggingWidth, setDraggingWidth] = useState(false);
   const [draggingSplit, setDraggingSplit] = useState(false);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -243,36 +252,49 @@ export function HerdrAppSidebar({
 
   function startHorizontalResize(event: React.MouseEvent) {
     event.preventDefault();
+    dragCleanupRef.current?.();
     const startX = event.clientX;
-    const startWidth = mode === "rail" ? 44 : sidebarWidth;
+    let currentMode = modeRef.current;
+    const startWidth = currentMode === "rail" ? 44 : sidebarWidth;
     setDraggingWidth(true);
 
     const onMove = (moveEvent: MouseEvent) => {
       const next = startWidth + (moveEvent.clientX - startX);
       if (next < SNAP_TO_RAIL_WIDTH) {
-        if (mode !== "rail") onModeChange("rail");
+        if (currentMode !== "rail") {
+          currentMode = "rail";
+          onModeChange("rail");
+        }
         return;
       }
-      if (mode === "rail") onModeChange("expanded");
+      if (currentMode === "rail") {
+        currentMode = "expanded";
+        onModeChange("expanded");
+      }
       setSidebarWidth(
         Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, next)),
       );
     };
 
-    const onUp = () => {
+    const cleanup = () => {
       setDraggingWidth(false);
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", cleanup);
+      if (dragCleanupRef.current === cleanup) {
+        dragCleanupRef.current = null;
+      }
     };
 
+    dragCleanupRef.current = cleanup;
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", cleanup);
   }
 
   function startVerticalSplitResize(event: React.MouseEvent) {
     event.preventDefault();
     const container = bodyRef.current;
     if (!container) return;
+    dragCleanupRef.current?.();
     setDraggingSplit(true);
 
     const onMove = (moveEvent: MouseEvent) => {
@@ -284,14 +306,18 @@ export function HerdrAppSidebar({
       );
     };
 
-    const onUp = () => {
+    const cleanup = () => {
       setDraggingSplit(false);
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", cleanup);
+      if (dragCleanupRef.current === cleanup) {
+        dragCleanupRef.current = null;
+      }
     };
 
+    dragCleanupRef.current = cleanup;
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", cleanup);
   }
 
   if (mode === "hidden") return null;
@@ -498,6 +524,18 @@ export function HerdrAppSidebar({
     }
   }
 
+  async function confirmClosePane(pane: HerdrPane) {
+    const ok = await confirm({
+      title: t("navigator.confirm.pane.close", { name: paneTitle(pane) }),
+      description: t("navigator.confirm.description"),
+      confirmLabel: t("navigator.close"),
+      destructive: true,
+    });
+    if (ok) {
+      await run("pane.close", { paneId: pane.pane_id });
+    }
+  }
+
   function renderSpaceRow(ws: HerdrWorkspace, colorIndex: number) {
     const color = spaceColor(colorIndex);
     const label = displaySpaceLabel(ws);
@@ -548,6 +586,7 @@ export function HerdrAppSidebar({
               void run("workspace.focus", { workspaceId: ws.workspace_id })
             }
             onKeyDown={(e) => {
+              if (e.target !== e.currentTarget) return;
               if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
                 void run("workspace.focus", { workspaceId: ws.workspace_id });
@@ -573,7 +612,7 @@ export function HerdrAppSidebar({
               </span>
             )}
             <SpaceStatusDot status={ws.agent_status} />
-            <div className="hidden items-center gap-0.5 group-hover:flex">
+            <div className="hidden items-center gap-0.5 group-hover:flex group-focus-within:flex pointer-coarse:flex">
               <button
                 type="button"
                 title={t("navigator.newWorktree")}
@@ -585,6 +624,7 @@ export function HerdrAppSidebar({
                   );
                   setWtBranch("");
                 }}
+                onKeyDown={(e) => e.stopPropagation()}
                 className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
               >
                 <GitBranch className="size-3" />
@@ -598,6 +638,7 @@ export function HerdrAppSidebar({
                   setRenameDraft(label);
                   setRenamingSpaceId(ws.workspace_id);
                 }}
+                onKeyDown={(e) => e.stopPropagation()}
                 className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
               >
                 <Pencil className="size-3" />
@@ -610,6 +651,7 @@ export function HerdrAppSidebar({
                   e.stopPropagation();
                   void confirmCloseSpace(ws);
                 }}
+                onKeyDown={(e) => e.stopPropagation()}
                 className="rounded p-0.5 text-muted-foreground hover:bg-destructive/20 hover:text-destructive"
               >
                 <X className="size-3" />
@@ -737,6 +779,8 @@ export function HerdrAppSidebar({
           {searchQuery && (
             <button
               type="button"
+              title={t("chrome.clearFilter")}
+              aria-label={t("chrome.clearFilter")}
               onClick={() => setSearchQuery("")}
               className="rounded p-0.5 text-muted-foreground hover:text-foreground"
             >
@@ -943,6 +987,7 @@ export function HerdrAppSidebar({
                             void run("pane.focus", { paneId: agent.pane_id })
                           }
                           onKeyDown={(e) => {
+                            if (e.target !== e.currentTarget) return;
                             if (e.key === "Enter" || e.key === " ") {
                               e.preventDefault();
                               void run("pane.focus", { paneId: agent.pane_id });
@@ -959,7 +1004,7 @@ export function HerdrAppSidebar({
                             <span className="min-w-0 flex-1 truncate font-medium text-foreground">
                               {paneTitle(agent)}
                             </span>
-                            <div className="hidden items-center gap-0.5 group-hover:flex">
+                            <div className="hidden items-center gap-0.5 group-hover:flex group-focus-within:flex pointer-coarse:flex">
                               <button
                                 type="button"
                                 title={t(
@@ -979,6 +1024,7 @@ export function HerdrAppSidebar({
                                     pinned: !agent.pinned,
                                   });
                                 }}
+                                onKeyDown={(e) => e.stopPropagation()}
                                 className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
                               >
                                 {agent.pinned ? (
@@ -997,9 +1043,23 @@ export function HerdrAppSidebar({
                                     paneId: agent.pane_id,
                                   });
                                 }}
+                                onKeyDown={(e) => e.stopPropagation()}
                                 className="rounded p-0.5 text-muted-foreground hover:bg-destructive/20 hover:text-destructive"
                               >
                                 <OctagonX className="size-3" />
+                              </button>
+                              <button
+                                type="button"
+                                title={t("navigator.closePane")}
+                                aria-label={`${t("navigator.closePane")} ${paneTitle(agent)}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void confirmClosePane(agent);
+                                }}
+                                onKeyDown={(e) => e.stopPropagation()}
+                                className="rounded p-0.5 text-muted-foreground hover:bg-destructive/20 hover:text-destructive"
+                              >
+                                <X className="size-3" />
                               </button>
                             </div>
                             <StatusIndicator status={agent.agent_status} />
@@ -1039,13 +1099,21 @@ export function HerdrAppSidebar({
                         )}
 
                         {subAgents.map((sub, idx) => (
-                          <button
+                          <div
                             key={sub.pane_id}
-                            type="button"
+                            role="button"
+                            tabIndex={0}
                             onClick={() =>
                               void run("pane.focus", { paneId: sub.pane_id })
                             }
-                            className="flex items-center gap-1.5 rounded px-2 py-0.5 pl-4 text-left text-[11px] text-muted-foreground hover:bg-muted/60 hover:text-foreground"
+                            onKeyDown={(e) => {
+                              if (e.target !== e.currentTarget) return;
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                void run("pane.focus", { paneId: sub.pane_id });
+                              }
+                            }}
+                            className="group flex items-center gap-1.5 rounded px-2 py-0.5 pl-4 text-left text-[11px] text-muted-foreground cursor-pointer hover:bg-muted/60 hover:text-foreground"
                           >
                             <span className="font-mono text-muted-foreground/60">
                               {idx === subAgents.length - 1 ? "└" : "├"}
@@ -1053,8 +1121,21 @@ export function HerdrAppSidebar({
                             <span className="min-w-0 flex-1 truncate">
                               {paneTitle(sub)}
                             </span>
+                            <button
+                              type="button"
+                              title={t("navigator.closePane")}
+                              aria-label={`${t("navigator.closePane")} ${paneTitle(sub)}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void confirmClosePane(sub);
+                              }}
+                              onKeyDown={(e) => e.stopPropagation()}
+                              className="hidden rounded p-0.5 text-muted-foreground hover:bg-destructive/20 hover:text-destructive group-hover:inline-flex group-focus-within:inline-flex pointer-coarse:inline-flex"
+                            >
+                              <X className="size-3" />
+                            </button>
                             <StatusIndicator status={sub.agent_status} />
-                          </button>
+                          </div>
                         ))}
                       </div>
                     );

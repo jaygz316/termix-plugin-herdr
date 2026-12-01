@@ -14,6 +14,8 @@ interface TouchMouseLayerProps {
   /** Writes bytes to the session, as if typed. */
   send: (data: string) => void;
   longPressMs: number;
+  motionEnabled?: boolean;
+  anyEventEnabled?: boolean;
 }
 
 type Gesture =
@@ -42,6 +44,8 @@ interface Active {
 
 /** How far a finger may wander and still be a tap, in CSS pixels. */
 const SLOP = 10;
+const TWO_FINGER_TAP_MS = 500;
+const WHEEL_STEP_PX = 24;
 
 interface Marker {
   left: number;
@@ -66,10 +70,14 @@ export function TouchMouseLayer({
   readGrid,
   send,
   longPressMs,
+  motionEnabled = true,
+  anyEventEnabled = false,
 }: TouchMouseLayerProps) {
   const layerRef = useRef<HTMLDivElement>(null);
   const activeRef = useRef<Active | null>(null);
   const timerRef = useRef<number | null>(null);
+  const hoverCellRef = useRef<Cell | null>(null);
+  const wheelAccumRef = useRef<number>(0);
   const [marker, setMarker] = useState<Marker | null>(null);
   const markerTimer = useRef<number | null>(null);
 
@@ -117,6 +125,9 @@ export function TouchMouseLayer({
   }
 
   function onPointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    if (event.pointerType === "mouse" && event.shiftKey) {
+      return;
+    }
     if (activeRef.current) {
       const current = activeRef.current;
       if (current.gesture.kind === "pending" && event.pointerType !== "mouse") {
@@ -131,6 +142,11 @@ export function TouchMouseLayer({
           firstReleased: false,
           secondReleased: false,
         };
+        timerRef.current = window.setTimeout(() => {
+          if (activeRef.current?.gesture.kind === "twoFingerPending") {
+            cancel();
+          }
+        }, TWO_FINGER_TAP_MS);
         return;
       }
       cancel();
@@ -149,7 +165,13 @@ export function TouchMouseLayer({
           : event.button === 1
             ? MouseButton.middle
             : MouseButton.left;
-      send(sgrMouse(button, startCell));
+      send(
+        sgrMouse(button, startCell, {
+          shift: event.shiftKey,
+          alt: event.altKey,
+          ctrl: event.ctrlKey,
+        }),
+      );
       activeRef.current = {
         pointerId: event.pointerId,
         startX: event.clientX,
@@ -181,7 +203,19 @@ export function TouchMouseLayer({
 
   function onPointerMove(event: React.PointerEvent<HTMLDivElement>) {
     const active = activeRef.current;
-    if (!active) return;
+    if (!active) {
+      if (event.pointerType === "mouse" && anyEventEnabled) {
+        const grid = readGrid();
+        if (!grid) return;
+        const cell = cellAt(grid, event.clientX, event.clientY);
+        const prev = hoverCellRef.current;
+        if (!prev || prev.col !== cell.col || prev.row !== cell.row) {
+          hoverCellRef.current = cell;
+          send(sgrMouse(3, cell, { motion: true }));
+        }
+      }
+      return;
+    }
     if (active.gesture.kind === "twoFingerPending") {
       const g = active.gesture;
       if (event.pointerId === active.pointerId) {
@@ -250,7 +284,9 @@ export function TouchMouseLayer({
           cell.col !== gesture.lastCell.col ||
           cell.row !== gesture.lastCell.row
         ) {
-          send(sgrMouse(MouseButton.left, cell, { motion: true }));
+          if (motionEnabled) {
+            send(sgrMouse(MouseButton.left, cell, { motion: true }));
+          }
           gesture.lastCell = cell;
           showMarker(grid, cell, "drag", 0);
         }
@@ -260,7 +296,9 @@ export function TouchMouseLayer({
           cell.col !== gesture.lastCell.col ||
           cell.row !== gesture.lastCell.row
         ) {
-          send(sgrMouse(gesture.button, cell, { motion: true }));
+          if (motionEnabled) {
+            send(sgrMouse(gesture.button, cell, { motion: true }));
+          }
           gesture.lastCell = cell;
         }
         return;
@@ -332,10 +370,26 @@ export function TouchMouseLayer({
   function onWheel(event: React.WheelEvent<HTMLDivElement>) {
     const grid = readGrid();
     if (!grid || event.deltaY === 0) return;
+    const targetCell = cellAt(grid, event.clientX, event.clientY);
+    if (event.deltaMode === 0 && Math.abs(event.deltaY) < WHEEL_STEP_PX) {
+      wheelAccumRef.current += event.deltaY;
+      while (Math.abs(wheelAccumRef.current) >= WHEEL_STEP_PX) {
+        const dir = wheelAccumRef.current < 0 ? -1 : 1;
+        send(
+          sgrMouse(
+            dir < 0 ? MouseButton.wheelUp : MouseButton.wheelDown,
+            targetCell,
+          ),
+        );
+        wheelAccumRef.current -= dir * WHEEL_STEP_PX;
+      }
+      return;
+    }
+    wheelAccumRef.current = 0;
     send(
       sgrMouse(
         event.deltaY < 0 ? MouseButton.wheelUp : MouseButton.wheelDown,
-        cellAt(grid, event.clientX, event.clientY),
+        targetCell,
       ),
     );
   }

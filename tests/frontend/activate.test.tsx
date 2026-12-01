@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { useEffect } from "react";
 import {
+  checkFrameApp,
+  checkFrameViews,
   renderWithApp,
   type RenderedPluginApp,
 } from "@termix-ssh/plugin-sdk/testing";
@@ -454,5 +456,192 @@ describe("herdr activate", () => {
         },
       }),
     );
+
+    // On hc hosts, the key bar hides legacy Prefix and routes Spaces to the sidebar
+    // instead of sending tmux prefix bytes to the raw PTY.
+    fireEvent.click(screen.getByLabelText(locales.toolbar.keysOn));
+    await screen.findByTestId("herdr-key-bar");
+    expect(screen.queryByLabelText(locales.keys.prefixHint)).toBeNull();
+    fireEvent.click(screen.getByLabelText(locales.actions.workspacesHcHint));
+    expect(terminal.input).toEqual([]);
+
+    // Single-pane tabs still show the Close Pane button in the pane header bar,
+    // confirm with the user, call pane.close, and re-attach TerminalView when a
+    // surviving terminal_id is returned.
+    post.mockImplementationOnce(async () => ({
+      data: {
+        result: {
+          pane_id: "pf7b33a07abda79c075e93c65579ee5ee",
+          terminal_id: "t9",
+        },
+      },
+    }));
+    fireEvent.click(screen.getByTestId("herdr-close-focused-pane"));
+    fireEvent.click(await screen.findByText(locales.navigator.close));
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith("/hosts/7/actions", {
+        action: "pane.close",
+        params: { paneId: "pf7b33a07abda79c075e93c65579ee5ee" },
+      }),
+    );
+    await waitFor(() =>
+      expect(terminal.props.at(-1)).toMatchObject({
+        executeCommand: "hc attach t9",
+      }),
+    );
+  });
+
+  it("renders side-by-side split panes in HerdrSplitGrid on hc hosts", async () => {
+    const terminal = fakeTerminal();
+    const post = vi.fn(async () => ({ data: { result: {} } }));
+    const splitSnapshot = {
+      version: "0.1.19",
+      protocol: 2,
+      runtime: "hc",
+      focused_workspace_id: "sp11111111",
+      focused_tab_id: "tb11111111",
+      focused_pane_id: "p11111111",
+      focused_terminal_id: "t5",
+      workspaces: [
+        {
+          workspace_id: "sp11111111",
+          label: "bound",
+          number: 1,
+          focused: true,
+          active_tab_id: "tb11111111",
+          agent_status: "idle",
+          pane_count: 2,
+          tab_count: 1,
+        },
+      ],
+      tabs: [
+        {
+          tab_id: "tb11111111",
+          workspace_id: "sp11111111",
+          label: "bound",
+          number: 1,
+          focused: true,
+          agent_status: "idle",
+          pane_count: 2,
+        },
+      ],
+      panes: [
+        {
+          pane_id: "p11111111",
+          tab_id: "tb11111111",
+          workspace_id: "sp11111111",
+          focused: true,
+          label: "left-pane",
+          agent_status: "idle",
+          terminal_id: "t5",
+        },
+        {
+          pane_id: "p22222222",
+          tab_id: "tb11111111",
+          workspace_id: "sp11111111",
+          focused: false,
+          label: "right-pane",
+          agent_status: "idle",
+          terminal_id: "t6",
+        },
+      ],
+      layouts: [
+        {
+          tab_id: "tb11111111",
+          workspace_id: "sp11111111",
+          area: { x: 0, y: 0, width: 100, height: 40 },
+          focused_pane_id: "p11111111",
+          zoomed: false,
+          panes: [
+            {
+              pane_id: "p11111111",
+              focused: true,
+              rect: { x: 0, y: 0, width: 50, height: 40 },
+            },
+            {
+              pane_id: "p22222222",
+              focused: false,
+              rect: { x: 50, y: 0, width: 50, height: 40 },
+            },
+          ],
+        },
+      ],
+      agents: [],
+    };
+
+    const get = vi.fn(async () => ({
+      data: { available: true, snapshot: splitSnapshot },
+    }));
+    rendered = await renderWithApp(plugin, {
+      manifest,
+      locales,
+      api: { get, post, put: vi.fn(), delete: vi.fn() } as never,
+    });
+    rendered.app.registerComponent(
+      "terminal.view",
+      terminal.FakeTerminal as never,
+    );
+    rendered.renderTab("herdr", {
+      host,
+      isVisible: true,
+      tab: { id: "t", type: "herdr", label: "" },
+    });
+
+    const grid = await screen.findByTestId("herdr-split-grid");
+    expect(grid).toBeTruthy();
+
+    const leftPane = screen.getByTestId("herdr-split-pane-p11111111");
+    const rightPane = screen.getByTestId("herdr-split-pane-p22222222");
+    expect(leftPane.getAttribute("data-focused")).toBe("true");
+    expect(rightPane.getAttribute("data-focused")).toBe("false");
+    expect(leftPane.getAttribute("style")).toContain("width: 50%");
+    expect(rightPane.getAttribute("style")).toContain("left: 50%");
+
+    // Both terminals attach simultaneously.
+    const commands = terminal.props.map((p) => p.executeCommand);
+    expect(commands).toContain("hc attach t5");
+    expect(commands).toContain("hc attach t6");
+
+    // Clicking the unfocused split pane focuses it via pane.focus.
+    fireEvent.mouseDown(rightPane);
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith("/hosts/7/actions", {
+        action: "pane.focus",
+        params: { paneId: "p22222222" },
+      }),
+    );
+
+    // Closing the right split pane via its pane header button confirms and sends pane.close.
+    fireEvent.click(
+      screen.getByLabelText(`${locales.navigator.closePane} right-pane`),
+    );
+    fireEvent.click(await screen.findByText(locales.navigator.close));
+    await waitFor(() =>
+      expect(post).toHaveBeenCalledWith("/hosts/7/actions", {
+        action: "pane.close",
+        params: { paneId: "p22222222" },
+      }),
+    );
+  });
+
+  it("runs cleanly in an API v2 frame", async () => {
+    const { problems } = await checkFrameApp(plugin, {
+      manifest: manifestJson,
+    });
+    expect(problems).toEqual([]);
+  });
+
+  it("asks Termix only for what a frame may read", async () => {
+    const { refused } = await checkFrameViews(plugin, {
+      manifest: manifestJson,
+      hosts: [host],
+      respond: (_method, path) => {
+        if (path.endsWith("/state")) return { available: true, snapshot };
+        if (path.endsWith("/sessions"))
+          return { activeSession: "default", sessions: [{ name: "default" }] };
+        return {};
+      },
+    });
+    expect(refused).toEqual([]);
   });
 });

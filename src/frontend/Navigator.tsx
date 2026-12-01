@@ -289,12 +289,23 @@ export function Navigator({
   const [outputLoading, setOutputLoading] = useState(false);
 
   const panes = new Map(snapshot.panes.map((pane) => [pane.pane_id, pane]));
-  const focusedPane = snapshot.focused_pane_id
-    ? panes.get(snapshot.focused_pane_id)
-    : undefined;
-  const layout = snapshot.layouts.find(
-    (entry) => entry.tab_id === snapshot.focused_tab_id,
-  );
+  const focusedTabId =
+    snapshot.focused_tab_id ??
+    snapshot.tabs.find((t) => t.focused)?.tab_id ??
+    snapshot.tabs[0]?.tab_id ??
+    null;
+  const focusedPane =
+    (snapshot.focused_pane_id
+      ? (panes.get(snapshot.focused_pane_id) ??
+        snapshot.agents.find((a) => a.pane_id === snapshot.focused_pane_id))
+      : undefined) ??
+    snapshot.panes.find((p) => p.tab_id === focusedTabId && p.focused) ??
+    snapshot.panes.find((p) => p.tab_id === focusedTabId) ??
+    snapshot.panes[0];
+  const layout =
+    (focusedTabId
+      ? snapshot.layouts.find((entry) => entry.tab_id === focusedTabId)
+      : undefined) ?? snapshot.layouts[0];
   const workspaceLabel = new Map(
     snapshot.workspaces.map((ws) => [ws.workspace_id, ws.label]),
   );
@@ -308,6 +319,10 @@ export function Navigator({
   const workspaces = [...snapshot.workspaces].sort(
     (a, b) => a.number - b.number,
   );
+
+  useEffect(() => {
+    setOutputText("");
+  }, [focusedPane?.pane_id]);
 
   const refreshOutput = useCallback(async () => {
     if (!readPane || !focusedPane) return;
@@ -497,7 +512,9 @@ export function Navigator({
                     ? "warning"
                     : agent.agent_status === "error"
                       ? "destructive"
-                      : "success"
+                      : agent.agent_status === "done"
+                        ? "success"
+                        : "none"
                 }
                 badges={<StatusBadge status={agent.agent_status} />}
                 onClick={() => {
@@ -509,26 +526,28 @@ export function Navigator({
                 }}
                 actions={
                   <>
-                    <ListRowAction
-                      label={t(
-                        agent.pinned
-                          ? "navigator.unpinAgent"
-                          : "navigator.pinAgent",
-                      )}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        void run("agent.pin", {
-                          paneId: agent.pane_id,
-                          pinned: !agent.pinned,
-                        });
-                      }}
-                    >
-                      {agent.pinned ? (
-                        <PinOff className="size-3.5" />
-                      ) : (
-                        <Pin className="size-3.5" />
-                      )}
-                    </ListRowAction>
+                    {snapshot.runtime === "hc" && (
+                      <ListRowAction
+                        label={t(
+                          agent.pinned
+                            ? "navigator.unpinAgent"
+                            : "navigator.pinAgent",
+                        )}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void run("agent.pin", {
+                            paneId: agent.pane_id,
+                            pinned: !agent.pinned,
+                          });
+                        }}
+                      >
+                        {agent.pinned ? (
+                          <PinOff className="size-3.5" />
+                        ) : (
+                          <Pin className="size-3.5" />
+                        )}
+                      </ListRowAction>
+                    )}
                     <ListRowAction
                       label={t("navigator.interruptPane")}
                       onClick={(event) => {
@@ -872,7 +891,7 @@ export function Navigator({
         })}
       </Section>
 
-      {layout && (
+      {(layout || focusedPane) && (
         <Section
           title={t("navigator.panes")}
           action={
@@ -974,13 +993,15 @@ export function Navigator({
               }}
             />
           )}
-          <PaneMap
-            layout={layout}
-            panes={panes}
-            run={run}
-            onCloseNavigator={onCloseNavigator}
-          />
-          {focusedPane && layout.panes.length > 1 && (
+          {layout && (
+            <PaneMap
+              layout={layout}
+              panes={panes}
+              run={run}
+              onCloseNavigator={onCloseNavigator}
+            />
+          )}
+          {focusedPane && layout && layout.panes.length > 1 && (
             <div className="flex items-center justify-between gap-1 pt-0.5">
               <span className="text-[11px] text-muted-foreground">
                 {t("navigator.resizePane")}

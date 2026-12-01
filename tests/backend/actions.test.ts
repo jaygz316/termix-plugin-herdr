@@ -184,6 +184,24 @@ describe("buildAction", () => {
       kind: "cli",
       args: ["tab", "focus", "tb687ff508b103c6e1ee70bb55917be69a"],
     });
+    expect(
+      buildAction("workspace.rename", {
+        workspaceId: "w1",
+        label: "--help",
+      }),
+    ).toEqual({
+      kind: "cli",
+      args: ["workspace", "rename", "--", "w1", "--help"],
+    });
+    expect(
+      buildAction("pane.run", {
+        paneId: "w1:p1",
+        command: "-l",
+      }),
+    ).toEqual({
+      kind: "cli",
+      args: ["pane", "run", "--", "w1:p1", "-l"],
+    });
   });
 
   it("refuses unknown actions and bad ids", () => {

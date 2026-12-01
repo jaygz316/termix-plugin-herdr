@@ -19,6 +19,7 @@ import {
   SquareSplitHorizontal,
   SquareSplitVertical,
 } from "lucide-react";
+import type { HerdrRuntime } from "../shared/herdr";
 import {
   charBytes,
   keyBytes,
@@ -33,11 +34,15 @@ export interface KeyBarActions {
   splitRight: () => void;
   splitDown: () => void;
   zoom: () => void;
+  toggleSpaces?: () => void;
+  goTo?: () => void;
+  toggleSidebar?: () => void;
 }
 
 interface KeyBarProps {
   send: (data: string) => void;
   prefix: string;
+  runtime?: HerdrRuntime;
   appCursor: () => boolean;
   /** Focuses the terminal, which opens the phone's keyboard. */
   showKeyboard: () => void;
@@ -87,6 +92,7 @@ function BarButton({
 export function KeyBar({
   send,
   prefix,
+  runtime,
   appCursor,
   showKeyboard,
   actions,
@@ -94,6 +100,7 @@ export function KeyBar({
   const { t } = useTranslation();
   const [mods, setMods] = useState<Modifiers>(NO_MODS);
   const latched = mods.ctrl || mods.alt || mods.shift;
+  const isHc = runtime === "hc";
   const activeModNames = [
     mods.ctrl ? t("keys.ctrl") : null,
     mods.alt ? t("keys.alt") : null,
@@ -118,9 +125,11 @@ export function KeyBar({
         <BarButton label={t("keys.keyboard")} onPress={showKeyboard}>
           <Keyboard className="size-4" />
         </BarButton>
-        <BarButton label={t("keys.prefixHint")} onPress={() => send(prefix)}>
-          {t("keys.prefix")}
-        </BarButton>
+        {!isHc && (
+          <BarButton label={t("keys.prefixHint")} onPress={() => send(prefix)}>
+            {t("keys.prefix")}
+          </BarButton>
+        )}
         <BarButton
           label={t("keys.ctrl")}
           active={mods.ctrl}
@@ -217,6 +226,33 @@ export function KeyBar({
             autoComplete="off"
             spellCheck={false}
             value=""
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                setMods(NO_MODS);
+              } else if (event.key === "Enter") {
+                event.preventDefault();
+                key("enter");
+              } else if (event.key === "Backspace") {
+                event.preventDefault();
+                key("backspace");
+              } else if (event.key === "Tab") {
+                event.preventDefault();
+                key("tab");
+              } else if (event.key === "ArrowUp") {
+                event.preventDefault();
+                key("up");
+              } else if (event.key === "ArrowDown") {
+                event.preventDefault();
+                key("down");
+              } else if (event.key === "ArrowLeft") {
+                event.preventDefault();
+                key("left");
+              } else if (event.key === "ArrowRight") {
+                event.preventDefault();
+                key("right");
+              }
+            }}
             onChange={(event) => {
               const char = event.target.value.slice(-1);
               if (!char) return;
@@ -235,15 +271,23 @@ export function KeyBar({
       ) : (
         <div className="flex gap-1 overflow-x-auto">
           <BarButton
-            label={t("actions.workspacesHint")}
-            onPress={() => prefixThen("w")}
+            label={t(
+              isHc ? "actions.workspacesHcHint" : "actions.workspacesHint",
+            )}
+            onPress={() => {
+              if (isHc && actions.toggleSpaces) actions.toggleSpaces();
+              else prefixThen("w");
+            }}
           >
             <LayoutList className="size-4" />
             <span className="ml-1">{t("actions.workspaces")}</span>
           </BarButton>
           <BarButton
-            label={t("actions.gotoHint")}
-            onPress={() => prefixThen("g")}
+            label={t(isHc ? "actions.gotoHcHint" : "actions.gotoHint")}
+            onPress={() => {
+              if (isHc && actions.goTo) actions.goTo();
+              else prefixThen("g");
+            }}
           >
             <Navigation className="size-4" />
             <span className="ml-1">{t("actions.goto")}</span>
@@ -273,8 +317,11 @@ export function KeyBar({
             <Maximize2 className="size-4" />
           </BarButton>
           <BarButton
-            label={t("actions.sidebarHint")}
-            onPress={() => prefixThen("b")}
+            label={t(isHc ? "actions.sidebarHcHint" : "actions.sidebarHint")}
+            onPress={() => {
+              if (isHc && actions.toggleSidebar) actions.toggleSidebar();
+              else prefixThen("b");
+            }}
           >
             <PanelLeft className="size-4" />
           </BarButton>
